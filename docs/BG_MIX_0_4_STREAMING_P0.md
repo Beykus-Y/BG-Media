@@ -115,3 +115,32 @@ real licensed music and listening tests, growing-source cancellation/EOF,
 or old/new streaming comparison. No streaming algorithm or production
 behavior changed. These are open gates for subsequent work, not acceptance
 claims for #87.
+
+### Repeat without concurrent builds
+
+After all builds and tests finished, ran the CMake-built
+`bgmedia_mix_session_baseline` in 10 independent cold/warm pairs, sequentially
+with fresh temporary cache directories, using a fresh Python process to collect
+`resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss` for each child.
+Same inputs and settings as above. P50 is median; P95 is nearest-rank (with
+only 10 observations it is the maximum, not a reliable tail estimate).
+
+| Metric | Cold P50 | Cold P95 | Warm P50 | Warm P95 |
+| --- | ---: | ---: | ---: | ---: |
+| First deck, ms | 246.88 | 274.12 | 118.63 | 128.37 |
+| Both + plan, ms | 537.14 | 585.21 | 246.05 | 257.05 |
+| N+1 after first, ms | 291.32 | 311.10 | 126.31 | 142.58 |
+| Process peak RSS, KiB | 18154 | 18184 | 21964 | 22076 |
+
+N+1 samples (ms), in run order:
+- cold: 311.097, 300.452, 286.685, 274.609, 297.942, 281.164, 299.514, 295.962, 278.276, 275.48.
+- warm: 135.309, 131.734, 129.216, 123.41, 120.303, 142.584, 120.934, 118.819, 131.679, 122.2.
+
+All 20 exited 0 with identical preview, seek and manual-next results as
+above. Sampled prepared capacity was 9,216,000 bytes and sampled retired
+capacity was 0 in every run. Highest render duration: 0.790851 ms cold,
+0.094151 ms warm; no calls exceeded block duration, no nonfinite samples.
+The session is not playing during the preparation loop, and samples are
+rendered offline afterwards; these timings are not device scheduling
+measurements. Host CTest completed 28/28 groups (including mix and audio)
+in 15.34 s with no failures. No Android or SDL audio-device run was performed.
