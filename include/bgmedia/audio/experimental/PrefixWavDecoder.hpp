@@ -25,7 +25,9 @@ public:
     [[nodiscard]] const std::optional<WavInfo>& info() const noexcept { return info_; }
     // Output is interleaved; size must be a whole number of frames. Only the
     // returned complete frames are written. A retry starts at start + frames.
-    // EOF means all declared data is present; truncated finalized data is Error.
+    // EOF means all declared PCM bytes are present; truncated finalized data is Error.
+    // A non-Ok status may accompany complete frames already written (including
+    // cancellation); the caller decides whether to discard them or resume.
     [[nodiscard]] FrameRead readFrames(std::uint64_t start,
         std::span<float> output, std::stop_token stop = {});
 private:
