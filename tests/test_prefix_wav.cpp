@@ -431,6 +431,40 @@ TEST_CASE(audio.pcm_window_partial_and_error_statuses) {
     CHECK(cache.read(0, 1).status == WindowStatus::Unsupported);
 }
 
+TEST_CASE(audio.pcm_window_late_known_short_total_invalidates_readiness_before_final) {
+    Fixture f;
+    auto source = std::make_shared<CountingSource>(f.growing);
+    PcmWindowCache cache(128);
+    cache.bind(source);
+    // Two complete stereo frames can be read while the byte length is unknown.
+    f.appendTo(44 + 2 * 4);
+    REQUIRE(source->local.publish({f.written, std::nullopt, false}));
+    const auto oracle = WavDecoder{}.decode(f.full);
+    REQUIRE(oracle.ok);
+    const auto held = cache.read(0, 2);
+    checkWindow(held, oracle.audio, 0, 2);
+    const auto waiting = cache.read(2, 1);
+    CHECK(waiting.status == WindowStatus::WouldBlock);
+    CHECK(!waiting.owner && waiting.samples.empty());
+
+    // A trusted total smaller than the RIFF data end makes this source
+    // impossible to complete, even though its producer has not yet finalized.
+    // No bytes grow and no binding/generation changes here.
+    REQUIRE(source->local.publish({f.written, f.bytes.size() - 1, false}));
+    REQUIRE(!source->extent().final);
+    const auto callsBefore = source->calls;
+    const auto peakBefore = cache.peakRetainedBytes();
+    for (const std::uint64_t start : {0, 2}) {
+        const auto rejected = cache.read(start, 1);
+        CHECK(rejected.status == WindowStatus::Error);
+        CHECK(!rejected.cacheHit && !rejected.owner && rejected.samples.empty());
+    }
+    CHECK(source->calls == callsBefore);
+    CHECK(cache.peakRetainedBytes() == peakBefore);
+    // This rejects new readiness; it must not invalidate an existing borrow.
+    checkWindow(held, oracle.audio, 0, 2);
+}
+
 TEST_CASE(audio.pcm_window_repeated_read_measurement) {
     Fixture f;
     auto reference = WavDecoder{}.decode(f.full);
