@@ -172,12 +172,20 @@ TEST_CASE(audio.prefix_wav_corrupt_unsupported_and_cancelled) {
     REQUIRE(malformed.publish({f.bytes.size(), f.bytes.size(), true}));
     PrefixWavDecoder bad(malformed);
     CHECK(bad.open() == ReadStatus::Error);
-    f.bytes[20] = std::byte{3}; // float encoding: unsupported, not silent fallback
+    // Valid PCM8 is outside the prototype but the full decoder supports it.
+    f.bytes[32] = std::byte{2};
+    f.bytes[34] = std::byte{8};
+    for (unsigned i = 0; i < 4; ++i)
+        f.bytes[28 + i] = std::byte((88200u >> (8 * i)) & 255);
     f.writeFull();
     LocalPrefixSource unsupported(f.full);
     REQUIRE(unsupported.publish({f.bytes.size(), f.bytes.size(), true}));
     PrefixWavDecoder other(unsupported);
     CHECK(other.open() == ReadStatus::Unsupported);
+    CHECK(WavDecoder{}.decode(f.full).ok);
+#if defined(BGMEDIA_HAVE_MINIAUDIO) && BGMEDIA_HAVE_MINIAUDIO
+    CHECK(MiniaudioDecoder{}.decode(f.full).ok);
+#endif
     LocalPrefixSource broken(f.dir / "missing.wav");
     REQUIRE(broken.publish({44, f.bytes.size(), false}));
     PrefixWavDecoder missing(broken);
