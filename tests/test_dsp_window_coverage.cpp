@@ -119,3 +119,55 @@ TEST_CASE(mix.dsp_window_wsola_coverage_and_reset) {
                     ratio, start, end, hop);
     }
 }
+
+TEST_CASE(mix.dsp_window_wsola_stereo_reference_scan) {
+    auto full = signal(2);
+    for (std::size_t i = 0; i < full.frameCount(); ++i)
+        full.samples[i * 2 + 1] = -full.samples[i * 2];
+    // A distant seek must still know the first second's stereo polarity.
+    // Preserve the complete local seek range but remove the prefix scan.
+    constexpr std::size_t start = 60000;
+    constexpr std::size_t end = start + 4000;
+    auto localOnly = mask(full, start, end);
+    auto withReference = localOnly;
+    std::copy_n(full.samples.begin(), 48000 * 2, withReference.samples.begin());
+    auto a = WsolaStretcher{}.createStream(48000);
+    auto b = WsolaStretcher{}.createStream(48000);
+    auto c = WsolaStretcher{}.createStream(48000);
+    double p = start, q = start, r = start;
+    a->reset(p); b->reset(q); c->reset(r);
+    const auto hop = static_cast<std::size_t>(a->latencyFrames());
+    std::vector<float> expected(4 * hop), covered(expected.size()), missing(expected.size());
+    a->render(full, p, 1.5, 1.5, expected.data(), 2 * hop);
+    b->render(withReference, q, 1.5, 1.5, covered.data(), 2 * hop);
+    c->render(localOnly, r, 1.5, 1.5, missing.data(), 2 * hop);
+    CHECK(expected == covered);
+    CHECK(expected != missing);
+    CHECK(p == q && q == r);
+}
+
+TEST_CASE(mix.dsp_window_wsola_queued_ramp) {
+    auto full = signal();
+    // The bound here is deliberately conservative for this finite trace;
+    // the public API does not expose ringCount or the chosen search offset.
+    auto sufficient = mask(full, 9000, 16000);
+    auto insufficient = mask(full, 10000, 10128);
+    auto a = WsolaStretcher{}.createStream(48000);
+    auto b = WsolaStretcher{}.createStream(48000);
+    auto c = WsolaStretcher{}.createStream(48000);
+    double p = 10000, q = p, r = p;
+    a->reset(p); b->reset(q); c->reset(r);
+    std::array<float, 256> expected{}, covered{}, missing{};
+    bool changed = false;
+    for (unsigned block = 0; block < 16; ++block) {
+        const double lo = 0.75 + block * 0.04;
+        const double hi = lo + 0.04;
+        a->render(full, p, lo, hi, expected.data(), 128);
+        b->render(sufficient, q, lo, hi, covered.data(), 128);
+        c->render(insufficient, r, lo, hi, missing.data(), 128);
+        CHECK(expected == covered);
+        changed |= expected != missing;
+        CHECK(p == q && q == r);
+    }
+    CHECK(changed);
+}
