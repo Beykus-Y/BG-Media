@@ -3,6 +3,7 @@ add_executable(bgmedia_tests
     test_audio.cpp
     test_prefix_wav.cpp
     test_analysis.cpp
+    test_global_analysis_experiment.cpp
     test_cache.cpp
     test_sync.cpp
     test_choreography.cpp
