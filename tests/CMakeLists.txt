@@ -43,7 +43,10 @@ target_link_libraries(bgmedia_tests PRIVATE
     bgmedia_test_signals
 )
 if(TARGET bgmedia_miniaudio)
-    target_sources(bgmedia_tests PRIVATE test_flac_window_experiment.cpp)
+    target_sources(bgmedia_tests PRIVATE
+        test_flac_window_experiment.cpp
+        test_mp3_window_experiment.cpp
+    )
     target_include_directories(bgmedia_tests PRIVATE
         ${CMAKE_SOURCE_DIR}/third_party/miniaudio)
     target_link_libraries(bgmedia_tests PRIVATE bgmedia_miniaudio)
