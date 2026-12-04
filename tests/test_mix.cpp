@@ -1281,6 +1281,70 @@ TEST_CASE("mix.session_manual_select_cuts_without_transition") {
     CHECK(after.decks[deckIndex(incoming)].positionSeconds < 0.45);
 }
 
+TEST_CASE("mix.session_manual_select_pending_does_not_interrupt_active_transition") {
+    MixEngine engine(kRate);
+    MixSession session(engine, makeTestPrepare());
+    SessionPump pump{engine, session};
+    const auto a = session.addTrack("alpha.wav");
+    const auto b = session.addTrack("beta.wav");
+    const auto pending = session.addTrack("gamma.wav");
+    REQUIRE(a != 0 && b != 0 && pending != 0);
+    REQUIRE(pump.waitForDecks(2));
+    session.setAutoQueue(false); // submit exactly one explicit musical plan below
+    session.play();
+    pump.forSeconds(0.05);
+
+    const auto queued = session.snapshot();
+    REQUIRE(queued.engine.master == DeckId::A);
+    REQUIRE(queued.engine.decks[0].trackId == a && queued.engine.decks[0].playing);
+    REQUIRE(queued.engine.decks[1].trackId == b);
+    const auto state = std::find_if(queued.queue.begin(), queued.queue.end(),
+        [pending](const auto& item) { return item.id == pending; });
+    REQUIRE(state != queued.queue.end());
+    REQUIRE(state->state == bgmedia::mix::QueueState::Pending);
+
+    const auto completedBefore = engine.completedTransitions();
+    REQUIRE(engine.startTransition(crossfadePlan(engine, 0.25, 0.0)));
+    pump.once();
+    const auto before = engine.snapshot();
+    REQUIRE(before.phase == TransitionPhase::Running);
+    REQUIRE(before.master == DeckId::A);
+    CHECK(session.manualSelect(pending) == MixSession::ManualSelectResult::NotReady);
+
+    pump.once();
+    const auto after = engine.snapshot();
+    CHECK(after.phase == TransitionPhase::Running);
+    CHECK(after.master == DeckId::A && !after.paused);
+    CHECK(after.decks[0].trackId == a && after.decks[1].trackId == b);
+    CHECK(after.decks[0].positionSeconds > before.decks[0].positionSeconds);
+    CHECK(after.transitionProgress > before.transitionProgress);
+    CHECK(engine.completedTransitions() == completedBefore);
+
+    // Drive the original A→B transition through its natural completion.
+    for (int block = 0; block < 40 && engine.completedTransitions() == completedBefore;
+         ++block) {
+        pump.once();
+    }
+    const auto completed = engine.snapshot();
+    REQUIRE(completed.completedTransitions == completedBefore + 1);
+    CHECK(completed.phase == TransitionPhase::Idle);
+    CHECK(completed.master == DeckId::B);
+    CHECK(completed.decks[1].trackId == b && completed.decks[1].playing);
+    CHECK(!completed.paused);
+
+    // After handoff A's deck is available and the pending row finally becomes
+    // playable as a successor. The rejected request must not run even now.
+    pump.once();
+    REQUIRE(pump.waitForDecks(2));
+    pump.once();
+    const auto prepared = engine.snapshot();
+    CHECK(prepared.completedTransitions == completedBefore + 1);
+    CHECK(prepared.phase == TransitionPhase::Idle && !prepared.paused);
+    CHECK(prepared.master == DeckId::B);
+    CHECK(prepared.decks[1].trackId == b && prepared.decks[1].playing);
+    CHECK(prepared.decks[0].trackId == pending && !prepared.decks[0].playing);
+}
+
 TEST_CASE("mix.session_manual_select_keeps_paused_intent") {
     MixEngine engine(kRate);
     MixSession session(engine, makeTestPrepare());
