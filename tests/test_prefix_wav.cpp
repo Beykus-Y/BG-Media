@@ -1,5 +1,6 @@
 #include "framework.hpp"
 #include "bgmedia/audio/experimental/PrefixWavDecoder.hpp"
+#include "bgmedia/audio/experimental/PcmWindowCache.hpp"
 #include "bgmedia/audio/WavDecoder.hpp"
 #if defined(BGMEDIA_HAVE_MINIAUDIO) && BGMEDIA_HAVE_MINIAUDIO
 #include "bgmedia/audio/MiniaudioDecoder.hpp"
@@ -274,4 +275,246 @@ TEST_CASE(audio.prefix_wav_incremental_pcm_equals_full) {
     REQUIRE(mainPath.ok);
     CHECK(pcm == mainPath.audio.samples);
 #endif
+}
+
+namespace {
+struct CountingSource final : ByteSource {
+    LocalPrefixSource local;
+    std::size_t bytes = 0, calls = 0;
+    explicit CountingSource(const std::filesystem::path& path) : local(path) {}
+    SourceExtent extent() const noexcept override { return local.extent(); }
+    ByteRead readAt(std::uint64_t offset, std::span<std::byte> output,
+                    std::stop_token stop) override {
+        auto r = local.readAt(offset, output, stop);
+        bytes += r.bytes;
+        ++calls;
+        return r;
+    }
+};
+
+std::shared_ptr<CountingSource> completeSource(const Fixture& f) {
+    auto source = std::make_shared<CountingSource>(f.full);
+    REQUIRE(source->local.publish({f.bytes.size(), f.bytes.size(), true}));
+    return source;
+}
+
+void checkWindow(const WindowRead& read, const AudioData& reference,
+                 std::size_t start, std::size_t frames) {
+    REQUIRE(read.status == WindowStatus::Ok);
+    REQUIRE(read.owner);
+    CHECK(read.samples.size() == frames * reference.channels);
+    CHECK(read.owner->channels() == reference.channels);
+    CHECK(read.owner->sampleRate() == reference.sampleRate);
+    CHECK(std::equal(read.samples.begin(), read.samples.end(),
+                     reference.samples.begin() + start * reference.channels));
+}
+}
+
+TEST_CASE(audio.pcm_window_overlap_seek_and_eviction) {
+    for (unsigned channels : {1u, 2u}) {
+        Fixture f(channels);
+        const auto reference = WavDecoder{}.decode(f.full);
+        REQUIRE(reference.ok);
+        auto source = completeSource(f);
+        const std::size_t windowBytes = 128 * channels * sizeof(float);
+        PcmWindowCache cache(2 * windowBytes);
+        cache.bind(source);
+        auto a = cache.read(100, 128);
+        checkWindow(a, reference.audio, 100, 128);
+        CHECK(!a.cacheHit);
+        auto b = cache.read(180, 128); // overlapping, not contained
+        checkWindow(b, reference.audio, 180, 128);
+        CHECK(!b.cacheHit);
+        const auto before = source->bytes;
+        auto sub = cache.read(120, 64);
+        checkWindow(sub, reference.audio, 120, 64);
+        CHECK(sub.cacheHit && sub.owner == a.owner);
+        CHECK(source->bytes == before);
+        CHECK(cache.retainedBytes() == 2 * windowBytes);
+        CHECK(cache.read(500, 128).status == WindowStatus::BudgetExceeded);
+        CHECK(cache.peakRetainedBytes() == 2 * windowBytes);
+        b = {};
+        auto far = cache.read(900, 128);
+        checkWindow(far, reference.audio, 900, 128);
+        CHECK(!far.cacheHit);
+        CHECK(cache.retainedBytes() == 2 * windowBytes);
+        // Independently retained snapshot is still valid after eviction.
+        checkWindow(a, reference.audio, 100, 128);
+        checkWindow(sub, reference.audio, 120, 64);
+        far = {};
+        auto back = cache.read(180, 128);
+        checkWindow(back, reference.audio, 180, 128);
+        CHECK(!back.cacheHit);
+        CHECK(cache.peakRetainedBytes() == 2 * windowBytes);
+    }
+}
+
+TEST_CASE(audio.pcm_window_generation_retains_live_snapshots) {
+    Fixture oldTrack, newTrack;
+    newTrack.bytes[44] = std::byte{0x34};
+    newTrack.bytes[45] = std::byte{0x12};
+    newTrack.writeFull();
+    auto oldRef = WavDecoder{}.decode(oldTrack.full);
+    auto newRef = WavDecoder{}.decode(newTrack.full);
+    REQUIRE(oldRef.ok && newRef.ok);
+    constexpr std::size_t bytes = 64 * 2 * sizeof(float);
+    PcmWindowCache cache(bytes);
+    cache.bind(completeSource(oldTrack));
+    auto held = cache.read(0, 64);
+    checkWindow(held, oldRef.audio, 0, 64);
+    const auto generation = held.owner->generation();
+    cache.bind(completeSource(newTrack));
+    CHECK(cache.retainedBytes() == bytes);
+    CHECK(cache.read(0, 64).status == WindowStatus::BudgetExceeded);
+    checkWindow(held, oldRef.audio, 0, 64);
+    auto independent = held.owner;
+    held = {};
+    CHECK(cache.retainedBytes() == bytes);
+    CHECK(cache.read(0, 64).status == WindowStatus::BudgetExceeded);
+    independent.reset();
+    CHECK(cache.retainedBytes() == 0);
+    auto fresh = cache.read(0, 64);
+    checkWindow(fresh, newRef.audio, 0, 64);
+    CHECK(!fresh.cacheHit && fresh.owner->generation() != generation);
+    cache.bind(nullptr);
+    CHECK(cache.read(0, 64).status == WindowStatus::Error);
+    checkWindow(fresh, newRef.audio, 0, 64);
+    CHECK(cache.retainedBytes() == bytes);
+    fresh = {};
+    CHECK(cache.retainedBytes() == 0);
+    CHECK(cache.peakRetainedBytes() == bytes);
+}
+
+TEST_CASE(audio.pcm_window_partial_and_error_statuses) {
+    Fixture f;
+    auto source = std::make_shared<CountingSource>(f.growing);
+    PcmWindowCache cache(128);
+    cache.bind(source);
+    f.appendTo(43);
+    REQUIRE(source->local.publish({43, std::nullopt, false}));
+    CHECK(cache.read(0, 2).status == WindowStatus::WouldBlock);
+    f.appendTo(49);
+    REQUIRE(source->local.publish({49, std::nullopt, false}));
+    auto missing = cache.read(0, 2);
+    CHECK(missing.status == WindowStatus::WouldBlock && !missing.owner && missing.samples.empty());
+    CHECK(cache.retainedBytes() == 0);
+    CHECK(cache.peakRetainedBytes() == 16);
+    auto first = cache.read(0, 1);
+    REQUIRE(first.status == WindowStatus::Ok);
+    CHECK(first.samples[0] == -1.0f);
+    CHECK(cache.read(2999, 1).status == WindowStatus::WouldBlock);
+    CHECK(cache.read(3000, 1).status == WindowStatus::WouldBlock);
+    f.appendTo(60);
+    REQUIRE(source->local.publish({60, std::nullopt, false}));
+    auto ready = cache.read(0, 2);
+    const auto reference = WavDecoder{}.decode(f.full);
+    REQUIRE(reference.ok);
+    checkWindow(ready, reference.audio, 0, 2);
+    CHECK(!ready.cacheHit);
+    std::stop_source stop;
+    stop.request_stop();
+    CHECK(cache.read(0, 1, stop.get_token()).status == WindowStatus::Cancelled);
+    CHECK(cache.read(1, 3, stop.get_token()).status == WindowStatus::Cancelled);
+    CHECK(cache.read(0, 17).status == WindowStatus::BudgetExceeded);
+    REQUIRE(source->local.publish({60, std::nullopt, true}));
+    CHECK(cache.read(0, 1).status == WindowStatus::Error); // even on cached range
+    checkWindow(first, reference.audio, 0, 1);
+    cache.bind(completeSource(f));
+    CHECK(cache.read(3000, 1).status == WindowStatus::EndOfFile);
+    CHECK(cache.read(2999, 2).status == WindowStatus::EndOfFile);
+    CHECK(cache.read(0, 0).status == WindowStatus::Error);
+    f.bytes[20] = std::byte{3};
+    f.writeFull();
+    cache.bind(completeSource(f));
+    CHECK(cache.read(0, 1).status == WindowStatus::Unsupported);
+}
+
+TEST_CASE(audio.pcm_window_repeated_read_measurement) {
+    Fixture f;
+    auto reference = WavDecoder{}.decode(f.full);
+    REQUIRE(reference.ok);
+    constexpr std::size_t repetitions = 1000;
+    constexpr std::size_t frameBytes = 2 * sizeof(float);
+    constexpr std::size_t windowBytes = 128 * frameBytes;
+    constexpr std::array<std::pair<std::size_t, std::size_t>, 5> trace{{
+        {100, 128}, {200, 128}, {120, 64}, {100, 128}, {200, 128}
+    }};
+    auto direct = completeSource(f);
+    PrefixWavDecoder decoder(*direct);
+    std::array<float, 128 * 2> buffer{};
+    const auto startDirect = std::chrono::steady_clock::now();
+    REQUIRE(decoder.open() == ReadStatus::Ok);
+    for (std::size_t i = 0; i < repetitions; ++i) {
+        for (const auto& [start, frames] : trace) {
+            auto out = std::span(buffer).first(frames * 2);
+            auto r = decoder.readFrames(start, out);
+            REQUIRE(r.status == ReadStatus::Ok && r.frames == frames);
+            CHECK(std::equal(out.begin(), out.end(), reference.audio.samples.begin() + start * 2));
+        }
+    }
+    const auto directMs = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - startDirect).count();
+    auto cached = completeSource(f);
+    PcmWindowCache cache(2 * windowBytes);
+    cache.bind(cached);
+    std::size_t hits = 0;
+    const auto startCached = std::chrono::steady_clock::now();
+    for (std::size_t i = 0; i < repetitions; ++i) {
+        for (const auto& [start, frames] : trace) {
+            auto r = cache.read(start, frames);
+            checkWindow(r, reference.audio, start, frames);
+            hits += r.cacheHit ? 1 : 0;
+        }
+    }
+    const auto cachedMs = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - startCached).count();
+    CHECK(hits == repetitions * trace.size() - 2);
+    CHECK(direct->bytes == 44 + repetitions * (128 * 4 + 64) * 4);
+    CHECK(cached->bytes == 44 + 2 * 128 * 4);
+    CHECK(cache.peakRetainedBytes() == 2 * windowBytes);
+    std::cout << "PCM window trace: requests=" << repetitions * trace.size()
+              << " direct_bytes=" << direct->bytes << " cached_bytes=" << cached->bytes
+              << " direct_calls=" << direct->calls << " cached_calls=" << cached->calls
+              << " hits=" << hits << " direct_pcm_bytes=" << sizeof(buffer)
+              << " cache_peak_pcm_bytes=" << cache.peakRetainedBytes()
+              << " direct_ms=" << directMs << " cache_ms=" << cachedMs << '\n';
+}
+
+TEST_CASE(audio.pcm_window_lru_and_cancelled_fill) {
+    Fixture f;
+    auto source = completeSource(f);
+    PcmWindowCache cache(2 * 64 * 2 * sizeof(float));
+    cache.bind(source);
+    CHECK(!cache.read(0, 64).cacheHit);
+    CHECK(!cache.read(64, 64).cacheHit);
+    CHECK(cache.read(0, 64).cacheHit); // refresh first range
+    CHECK(!cache.read(128, 64).cacheHit); // evict second, not first
+    CHECK(cache.read(0, 64).cacheHit);
+    CHECK(!cache.read(64, 64).cacheHit);
+    CHECK(cache.retainedBytes() == cache.budgetBytes());
+
+    struct CancellingSource final : ByteSource {
+        std::shared_ptr<CountingSource> source;
+        std::stop_source cancel;
+        unsigned payloadReads = 0;
+        explicit CancellingSource(std::shared_ptr<CountingSource> s) : source(std::move(s)) {}
+        SourceExtent extent() const noexcept override { return source->extent(); }
+        ByteRead readAt(std::uint64_t offset, std::span<std::byte> bytes,
+                        std::stop_token stop) override {
+            if (offset >= 44 && ++payloadReads == 2) cancel.request_stop();
+            return source->readAt(offset, bytes, stop);
+        }
+    };
+    auto cancelling = std::make_shared<CancellingSource>(source);
+    PcmWindowCache large(2000 * 2 * sizeof(float));
+    large.bind(cancelling);
+    auto failed = large.read(0, 2000, cancelling->cancel.get_token());
+    CHECK(failed.status == WindowStatus::Cancelled && !failed.owner && failed.samples.empty());
+    CHECK(large.retainedBytes() == 0);
+    CHECK(large.peakRetainedBytes() == large.budgetBytes());
+    auto resumed = large.read(0, 2000);
+    const auto reference = WavDecoder{}.decode(f.full);
+    REQUIRE(reference.ok);
+    checkWindow(resumed, reference.audio, 0, 2000);
+    CHECK(!resumed.cacheHit);
 }
