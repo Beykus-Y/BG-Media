@@ -1,10 +1,14 @@
 #include "framework.hpp"
 #include "bgmedia/mix/ITimeStretchProcessor.hpp"
+#include "../src/mix/ResampleCoefficientCache.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <memory>
 #include <stdexcept>
+#include <utility>
+#include <vector>
 
 namespace {
 using namespace bgmedia::mix;
@@ -68,6 +72,131 @@ TEST_CASE(mix.dsp_window_linear_and_sinc_coverage) {
         });
     } catch (const Cancel&) { cancelled = true; }
     CHECK(cancelled && calls == 4);
+}
+
+TEST_CASE(mix.resample_coefficient_cache_preserves_tables_and_cancellation) {
+    using namespace bgmedia::mix;
+    using namespace bgmedia::mix::detail;
+
+    // These representative interleaved samples were captured from the
+    // pre-cache implementation on the same 2048-frame deterministic signal.
+    auto sourceFor = [](std::uint32_t rate) {
+        PcmTrack source;
+        source.sampleRate = rate;
+        source.channels = 2;
+        source.samples.resize(2048 * 2);
+        for (std::size_t frame = 0; frame < 2048; ++frame) {
+            source.samples[frame * 2] = static_cast<float>(
+                0.31 * std::sin(frame * 0.037) + 0.12 * std::cos(frame * 0.113));
+            source.samples[frame * 2 + 1] = static_cast<float>(
+                0.23 * std::cos(frame * 0.051) - 0.08 * std::sin(frame * 0.171));
+        }
+        return source;
+    };
+    auto directReference = [](const PcmTrack& source, std::uint32_t targetRate) {
+        const double ratio = static_cast<double>(targetRate) / source.sampleRate;
+        const double cutoff = std::min(1.0, ratio) * 0.97;
+        const std::size_t width = tableWidth(cutoff);
+        const int halfWidth = static_cast<int>(width / 2);
+        const std::size_t outFrames = std::max<std::size_t>(1, static_cast<std::size_t>(
+            std::llround(static_cast<double>(source.frameCount()) * ratio)));
+        std::vector<float> table(static_cast<std::size_t>(kResamplePhases + 1) * width);
+        generateTable(table, width, cutoff, {});
+        PcmTrack output;
+        output.sampleRate = targetRate;
+        output.channels = source.channels;
+        output.samples.resize(outFrames * output.channels);
+        const double step = 1.0 / ratio;
+        for (std::size_t frame = 0; frame < outFrames; ++frame) {
+            const double position = static_cast<double>(frame) * step;
+            const auto base = static_cast<long long>(std::floor(position));
+            const double phasePosition = (position - static_cast<double>(base)) * kResamplePhases;
+            const int phase = std::min(kResamplePhases - 1, static_cast<int>(phasePosition));
+            const float mix = static_cast<float>(phasePosition - phase);
+            const float* firstTable = table.data() + static_cast<std::size_t>(phase) * width;
+            const float* secondTable = firstTable + width;
+            const long long first = base - halfWidth + 1;
+            for (std::uint32_t channel = 0; channel < source.channels; ++channel) {
+                float sum = 0.0f;
+                for (std::size_t tap = 0; tap < width; ++tap) {
+                    const long long index = first + static_cast<long long>(tap);
+                    if (index < 0 || index >= static_cast<long long>(source.frameCount())) continue;
+                    sum += source.samples[static_cast<std::size_t>(index) * source.channels + channel] *
+                        (firstTable[tap] + (secondTable[tap] - firstTable[tap]) * mix);
+                }
+                output.samples[frame * source.channels + channel] = std::clamp(sum, -1.0f, 1.0f);
+            }
+        }
+        return output;
+    };
+
+    const auto upsampleInput = sourceFor(44100);
+    const auto upsampled = PcmTrack::resampled(upsampleInput, 48000);
+    CHECK(upsampled.samples == directReference(upsampleInput, 48000).samples);
+    REQUIRE(upsampled.samples.size() == 4458);
+    for (const auto& [index, expected] : std::array<std::pair<std::size_t, float>, 6>{
+             {{0, 0.118286960f}, {1, 0.226448372f}, {17, 0.136864483f},
+              {257, 0.144516081f}, {1000, -0.306529850f}, {2000, 0.0469366126f}}}) {
+        CHECK_NEAR(upsampled.samples[index], expected, 2e-6);
+    }
+    const auto downsampleInput = sourceFor(48000);
+    const auto downsampled = PcmTrack::resampled(downsampleInput, 44100);
+    CHECK(downsampled.samples == directReference(downsampleInput, 44100).samples);
+    REQUIRE(downsampled.samples.size() == 3764);
+    for (const auto& [index, expected] : std::array<std::pair<std::size_t, float>, 6>{
+             {{0, 0.113787532f}, {1, 0.217109352f}, {17, 0.125952616f},
+              {257, 0.233830675f}, {1000, 0.325562179f}, {2000, 0.0599886924f}}}) {
+        CHECK_NEAR(downsampled.samples[index], expected, 2e-6);
+    }
+
+    auto cache = std::make_unique<ResampleCoefficientCache>();
+    std::vector<float> directStorage;
+    const auto build = cache->table(44100, 48000, {}, directStorage);
+    REQUIRE(build.route == TableRoute::CacheBuilt);
+    CHECK(build.width == kUpsampleWidth);
+    std::vector<float> reference(build.values.size());
+    const double upCutoff = 0.97;
+    generateTable(reference, kUpsampleWidth, upCutoff, {});
+    CHECK(std::equal(build.values.begin(), build.values.end(), reference.begin()));
+    const auto hit = cache->table(44100, 48000, {}, directStorage);
+    CHECK(hit.route == TableRoute::CacheHit);
+    CHECK(hit.values.data() == build.values.data());
+
+    const auto reverseBuild = cache->table(48000, 44100, {}, directStorage);
+    REQUIRE(reverseBuild.route == TableRoute::CacheBuilt);
+    CHECK(reverseBuild.width == kDownsampleWidth);
+    const auto reverseHit = cache->table(48000, 44100, {}, directStorage);
+    CHECK(reverseHit.route == TableRoute::CacheHit);
+    CHECK(reverseHit.values.data() == reverseBuild.values.data());
+    CHECK(reverseHit.values.data() != hit.values.data());
+
+    const auto uncommon = cache->table(44100, 32000, {}, directStorage);
+    CHECK(uncommon.route == TableRoute::Direct);
+    CHECK(uncommon.values.data() == directStorage.data());
+    CHECK(kCoefficientCacheBytes == 213408);
+    CHECK(kCoefficientCacheBytes <= 224u * 1024u);
+    CHECK(sizeof(ResampleCoefficientCache) <= 224u * 1024u);
+
+    // A cancelled first build releases its claim and leaves no partial table
+    // published. A subsequent worker can build and reuse the full table.
+    auto cancellable = std::make_unique<ResampleCoefficientCache>();
+    unsigned checkpointCalls = 0;
+    struct Cancel {};
+    bool cancelled = false;
+    try {
+        (void)cancellable->table(44100, 48000, [&] {
+            if (++checkpointCalls == 3) throw Cancel{};
+        }, directStorage);
+    } catch (const Cancel&) {
+        cancelled = true;
+    }
+    CHECK(cancelled);
+    CHECK(checkpointCalls == 3);
+    CHECK(!cancellable->upsampleReady());
+    const auto afterCancel = cancellable->table(44100, 48000, {}, directStorage);
+    CHECK(afterCancel.route == TableRoute::CacheBuilt);
+    CHECK(cancellable->upsampleReady());
+    CHECK(cancellable->table(44100, 48000, {}, directStorage).route == TableRoute::CacheHit);
 }
 
 TEST_CASE(mix.dsp_window_wsola_coverage_and_reset) {
