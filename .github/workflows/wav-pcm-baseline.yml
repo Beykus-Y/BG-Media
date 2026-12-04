@@ -1,0 +1,45 @@
+name: WAV PCM baseline (Windows)
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/wav-pcm-baseline.yml"
+      - "tools/wav_pcm_baseline/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  wav-pcm-baseline:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Configure opt-in benchmark
+        run: >
+          cmake -S . -B build/wav-baseline -G Ninja
+          -DCMAKE_BUILD_TYPE=Release
+          -DBGMEDIA_BUILD_DESKTOP=OFF
+          -DBGMEDIA_BUILD_VOX=OFF
+          -DBGMEDIA_BUILD_TESTS=OFF
+          -DBGMEDIA_BUILD_TOOLS=ON
+          -DBGMEDIA_BUILD_MINIAUDIO=ON
+          -DBGMEDIA_BUILD_WAV_PCM_BASELINE=ON
+      - name: Build benchmark only
+        run: cmake --build build/wav-baseline --target bgmedia_wav_pcm_baseline --parallel 2
+      - name: Measure synthetic PCM
+        shell: pwsh
+        run: |
+          Write-Host "checkout_sha=$(git rev-parse HEAD) runner_os=$env:RUNNER_OS runner_arch=$env:RUNNER_ARCH cpu=$env:PROCESSOR_IDENTIFIER"
+          $wav = Join-Path $env:RUNNER_TEMP "bgmedia-p6c.wav"
+          python tools/wav_pcm_baseline/generate_fixture.py $wav
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "./build/wav-baseline/bin/bgmedia_wav_pcm_baseline.exe" $wav
+          exit $LASTEXITCODE
