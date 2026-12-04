@@ -1086,7 +1086,10 @@ TEST_CASE("mix.session_discards_successful_pcm_returned_after_track_removal") {
             // Model a decoder that cannot observe cancellation while blocked
             // and returns a complete PCM result after its queue item is gone.
             auto pcm = dcTrack(1.0, 0.31f);
-            stalePcm = pcm;
+            {
+                std::lock_guard lock(gateMutex);
+                stalePcm = pcm;
+            }
             out.audio = std::move(pcm);
             out.analysis = std::make_shared<AnalysisResult>(
                 analysisFor(123.0, 1.0));
@@ -1095,6 +1098,21 @@ TEST_CASE("mix.session_discards_successful_pcm_returned_after_track_removal") {
         replacementPrepared.store(true, std::memory_order_release);
         return prepare(path, out, error, std::move(progress));
     });
+    // Release the callback on every exit, including a failed REQUIRE,
+    // before MixSession's destructor waits for the preparation worker.
+    struct ReleasePrepareOnExit {
+        std::mutex& mutex;
+        std::condition_variable& cv;
+        bool& released;
+        void release() {
+            {
+                std::lock_guard lock(mutex);
+                released = true;
+            }
+            cv.notify_all();
+        }
+        ~ReleasePrepareOnExit() { release(); }
+    } releasePrepareOnExit{gateMutex, gateCv, releaseStalePrepare};
     SessionPump pump{engine, session};
     const auto removedId = session.addTrack("late-success.wav");
     bool entered = false;
@@ -1107,16 +1125,15 @@ TEST_CASE("mix.session_discards_successful_pcm_returned_after_track_removal") {
     CHECK(session.removeTrack(removedId));
     const auto replacementId = session.addTrack("replacement.wav");
     REQUIRE(replacementId != 0);
-    {
-        std::lock_guard lock(gateMutex);
-        releaseStalePrepare = true;
-    }
-    gateCv.notify_all();
+    releasePrepareOnExit.release();
 
     REQUIRE(pump.waitForDecks(1));
     const auto snapshot = session.snapshot();
     CHECK(replacementPrepared.load(std::memory_order_acquire));
-    CHECK(stalePcm.expired());
+    {
+        std::lock_guard lock(gateMutex);
+        CHECK(stalePcm.expired());
+    }
     REQUIRE(snapshot.queue.size() == 1);
     CHECK(snapshot.queue[0].id == replacementId);
     CHECK(snapshot.queue[0].state == bgmedia::mix::QueueState::Playing ||
