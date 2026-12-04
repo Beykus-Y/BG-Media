@@ -1,4 +1,5 @@
 #include "bgmedia/mix/PcmTrack.hpp"
+#include "ResampleCoefficientCache.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -130,53 +131,16 @@ PcmTrack PcmTrack::resampled(const PcmTrack& source, std::uint32_t targetRate,
     track.sampleRate = targetRate;
     track.channels = outChannels;
 
-    // Band-limited resampling: Kaiser-windowed sinc, polyphase table with
-    // linear interpolation between phases. The cutoff drops to the target
-    // Nyquist when downsampling so nothing aliases.
-    constexpr int kHalfTaps = 24;
-    constexpr int kPhases = 512;
-    const double cutoff = std::min(1.0, ratio) * 0.97;
-    const double kaiserBeta = 9.0;
-    const auto bessel0 = [](double x) {
-        double sum = 1.0;
-        double term = 1.0;
-        for (int k = 1; k < 40; ++k) {
-            term *= (x / (2.0 * k)) * (x / (2.0 * k));
-            sum += term;
-        }
-        return sum;
-    };
-    const double i0Beta = bessel0(kaiserBeta);
-    const double support = kHalfTaps / cutoff;
-    const int halfWidth = static_cast<int>(std::ceil(support));
-    const int width = halfWidth * 2;
-    const double kPi = 3.14159265358979323846;
-    // table[phase][tap]: tap t reads source index base - halfWidth + 1 + t.
-    std::vector<float> table(static_cast<std::size_t>(kPhases + 1) * width);
-    for (int ph = 0; ph <= kPhases; ++ph) {
-        if (checkpoint && (ph % 16 == 0)) checkpoint();
-        const double frac = static_cast<double>(ph) / kPhases;
-        double sum = 0.0;
-        for (int t = 0; t < width; ++t) {
-            const double d = (t - halfWidth + 1) - frac;
-            const double x = d * cutoff;
-            const double sinc = std::fabs(x) < 1e-12
-                                    ? 1.0
-                                    : std::sin(kPi * x) / (kPi * x);
-            const double u = d / support;
-            const double w = std::fabs(u) >= 1.0
-                                 ? 0.0
-                                 : bessel0(kaiserBeta * std::sqrt(1.0 - u * u)) / i0Beta;
-            const double v = sinc * w * cutoff;
-            table[static_cast<std::size_t>(ph) * width + t] = static_cast<float>(v);
-            sum += v;
-        }
-        if (sum > 0.0) {
-            for (int t = 0; t < width; ++t) {
-                table[static_cast<std::size_t>(ph) * width + t] /= static_cast<float>(sum);
-            }
-        }
-    }
+    // The output loop remains unchanged. Only the coefficient table for the
+    // two common desktop rate pairs is reused; all other pairs use the same
+    // cancellable per-call generation path as before.
+    static detail::ResampleCoefficientCache coefficientCache;
+    std::vector<float> directTableStorage;
+    const auto coefficientTable = coefficientCache.table(
+        source.sampleRate, targetRate, checkpoint, directTableStorage);
+    const auto width = static_cast<int>(coefficientTable.width);
+    const int halfWidth = width / 2;
+    constexpr int kPhases = detail::kResamplePhases;
 
     const double step = 1.0 / ratio;
     for (std::size_t i = 0; i < outFrames; ++i) {
@@ -186,7 +150,7 @@ PcmTrack PcmTrack::resampled(const PcmTrack& source, std::uint32_t targetRate,
         const double fracPos = (pos - static_cast<double>(base)) * kPhases;
         const int ph = std::min(kPhases - 1, static_cast<int>(fracPos));
         const float mix = static_cast<float>(fracPos - ph);
-        const float* t0 = &table[static_cast<std::size_t>(ph) * width];
+        const float* t0 = coefficientTable.values.data() + static_cast<std::size_t>(ph) * width;
         const float* t1 = t0 + width;
         const long long first = base - halfWidth + 1;
         for (std::uint32_t c = 0; c < outChannels; ++c) {
