@@ -17,6 +17,7 @@ struct ExactPcmRange {
 struct WavReadContext {
     std::uint64_t sourceGeneration = 0;
     std::uint64_t seekEpoch = 0;
+    std::uint64_t readAttempt = 0;
     ExactPcmRange range{};
     friend bool operator==(const WavReadContext&, const WavReadContext&) = default;
 };
@@ -78,6 +79,8 @@ public:
         bound_ = true;
         sourceGeneration_ = sourceGeneration;
         seekEpoch_ = 0;
+        readAttempt_ = 0;
+        hasReadAttempt_ = false;
         requiredRange_.reset();
         range_ = RangeReadiness::Unknown;
         analysis_ = AnalysisReadiness::Unknown;
@@ -96,6 +99,8 @@ public:
             seekEpoch_ == std::numeric_limits<std::uint64_t>::max()) return false;
         ++seekEpoch_;
         requiredRange_ = range;
+        readAttempt_ = 0;
+        hasReadAttempt_ = false;
         range_ = RangeReadiness::Unknown;
         deck_ = DeckReadiness::Unknown;
         transition_ = TransitionReadiness::Unknown;
@@ -103,14 +108,32 @@ public:
     }
 
     [[nodiscard]] std::optional<WavReadContext> context() const noexcept {
-        if (!bound_ || !requiredRange_) return std::nullopt;
-        return WavReadContext{sourceGeneration_, seekEpoch_, *requiredRange_};
+        if (!bound_ || !requiredRange_ || !hasReadAttempt_) return std::nullopt;
+        return WavReadContext{sourceGeneration_, seekEpoch_, readAttempt_, *requiredRange_};
+    }
+
+    // Start a distinct positional read attempt for the current exact range.
+    // Late results from an earlier retry in the same seek epoch are stale.
+    // A new attempt resets only range/deck/transition state; source-wide
+    // analysis remains valid, while fallback stays latched for this binding.
+    [[nodiscard]] std::optional<WavReadContext> beginAttempt() noexcept {
+        if (!bound_ || !requiredRange_ || readAttempt_ ==
+                std::numeric_limits<std::uint64_t>::max()) return std::nullopt;
+        ++readAttempt_;
+        hasReadAttempt_ = true;
+        range_ = RangeReadiness::Unknown;
+        deck_ = DeckReadiness::Unknown;
+        transition_ = TransitionReadiness::Unknown;
+        return context();
     }
 
     [[nodiscard]] CoordinatorApply recordRange(const WavReadContext& context,
                                                 RangeReadiness status) noexcept {
         if (!matches(context)) return CoordinatorApply::Stale;
         if (status == RangeReadiness::Unknown) return CoordinatorApply::Invalid;
+        if (range_ == RangeReadiness::Ready && status != RangeReadiness::Ready)
+            return CoordinatorApply::Stale;
+        if (isTerminal(range_) && status != range_) return CoordinatorApply::Stale;
         range_ = status;
         switch (status) {
             case RangeReadiness::EndOfFile:
@@ -144,6 +167,10 @@ public:
                                                DeckReadiness status) noexcept {
         if (!matches(context)) return CoordinatorApply::Stale;
         if (status == DeckReadiness::Unknown) return CoordinatorApply::Invalid;
+        if (deck_ == DeckReadiness::Ready && status != DeckReadiness::Ready)
+            return CoordinatorApply::Stale;
+        if (deck_ == DeckReadiness::Failed || deck_ == DeckReadiness::Cancelled)
+            return status == deck_ ? CoordinatorApply::Accepted : CoordinatorApply::Stale;
         deck_ = status;
         if (status == DeckReadiness::Failed)
             return requestFallback(FallbackCause::DeckFailure);
@@ -154,6 +181,11 @@ public:
                                                      TransitionReadiness status) noexcept {
         if (!matches(context)) return CoordinatorApply::Stale;
         if (status == TransitionReadiness::Unknown) return CoordinatorApply::Invalid;
+        if (transition_ == TransitionReadiness::Ready && status != TransitionReadiness::Ready)
+            return CoordinatorApply::Stale;
+        if (transition_ == TransitionReadiness::Rejected ||
+            transition_ == TransitionReadiness::Cancelled)
+            return status == transition_ ? CoordinatorApply::Accepted : CoordinatorApply::Stale;
         transition_ = status;
         if (status == TransitionReadiness::Rejected)
             return requestFallback(FallbackCause::TransitionRejected);
@@ -172,8 +204,15 @@ public:
 
 private:
     [[nodiscard]] bool matches(const WavReadContext& context) const noexcept {
-        return bound_ && requiredRange_ && context.sourceGeneration == sourceGeneration_ &&
-               context.seekEpoch == seekEpoch_ && context.range == *requiredRange_;
+        return bound_ && requiredRange_ && hasReadAttempt_ &&
+               context.sourceGeneration == sourceGeneration_ &&
+               context.seekEpoch == seekEpoch_ && context.readAttempt == readAttempt_ &&
+               context.range == *requiredRange_;
+    }
+
+    [[nodiscard]] static bool isTerminal(RangeReadiness status) noexcept {
+        return status == RangeReadiness::EndOfFile || status == RangeReadiness::Failed ||
+               status == RangeReadiness::Unsupported || status == RangeReadiness::Cancelled;
     }
 
     [[nodiscard]] CoordinatorApply requestFallback(FallbackCause cause) noexcept {
@@ -186,6 +225,8 @@ private:
     bool bound_ = false;
     std::uint64_t sourceGeneration_ = 0;
     std::uint64_t seekEpoch_ = 0;
+    std::uint64_t readAttempt_ = 0;
+    bool hasReadAttempt_ = false;
     std::optional<ExactPcmRange> requiredRange_;
     RangeReadiness range_ = RangeReadiness::Unknown;
     AnalysisReadiness analysis_ = AnalysisReadiness::Unknown;

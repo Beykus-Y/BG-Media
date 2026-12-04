@@ -7,11 +7,11 @@
 namespace {
 using namespace bgmedia::experimental;
 
-TEST_CASE(readiness_coordinator_keeps_range_analysis_deck_transition_separate) {
+TEST_CASE(readiness_coordinator.keeps_range_analysis_deck_transition_separate) {
     WavReadinessCoordinator coordinator;
     REQUIRE(coordinator.bind(17));
     REQUIRE(coordinator.seek({48000, 4096}));
-    const auto first = *coordinator.context();
+    const auto first = *coordinator.beginAttempt();
 
     CHECK(coordinator.recordRange(first, RangeReadiness::Ready) == CoordinatorApply::Accepted);
     CHECK(!coordinator.snapshot().canUseExperimentalTransition());
@@ -28,7 +28,7 @@ TEST_CASE(readiness_coordinator_keeps_range_analysis_deck_transition_separate) {
 
     // Seek creates a fresh exact-window epoch but preserves generation-wide analysis.
     REQUIRE(coordinator.seek({96000, 2048}));
-    const auto second = *coordinator.context();
+    const auto second = *coordinator.beginAttempt();
     auto afterSeek = coordinator.snapshot();
     CHECK(afterSeek.analysis == AnalysisReadiness::Ready);
     CHECK(afterSeek.range == RangeReadiness::Unknown);
@@ -46,11 +46,11 @@ TEST_CASE(readiness_coordinator_keeps_range_analysis_deck_transition_separate) {
     CHECK(!afterSeek.canUseExperimentalTransition());
 }
 
-TEST_CASE(readiness_coordinator_latches_fallback_once_for_deadline_or_terminal) {
+TEST_CASE(readiness_coordinator.latches_fallback_once_for_deadline_or_terminal) {
     WavReadinessCoordinator coordinator;
     REQUIRE(coordinator.bind(3));
     REQUIRE(coordinator.seek({0, 512}));
-    const auto current = *coordinator.context();
+    const auto current = *coordinator.beginAttempt();
 
     CHECK(coordinator.recordAnalysis(3, AnalysisReadiness::AwaitFinal) ==
           CoordinatorApply::Accepted);
@@ -69,16 +69,16 @@ TEST_CASE(readiness_coordinator_latches_fallback_once_for_deadline_or_terminal) 
     CHECK(state.fallbackCause == FallbackCause::Deadline); // first cause is stable
 
     REQUIRE(coordinator.seek({512, 512}));
-    const auto afterSeek = *coordinator.context();
+    const auto afterSeek = *coordinator.beginAttempt();
     CHECK(coordinator.deadlineExpired(current) == CoordinatorApply::Stale);
     CHECK(coordinator.deadlineExpired(afterSeek) == CoordinatorApply::FallbackAlreadyRequested);
 }
 
-TEST_CASE(readiness_coordinator_replacement_rejects_stale_generation_and_resets_binding) {
+TEST_CASE(readiness_coordinator.replacement_rejects_stale_generation_and_resets_binding) {
     WavReadinessCoordinator coordinator;
     REQUIRE(coordinator.bind(91));
     REQUIRE(coordinator.seek({2048, 1024}));
-    const auto old = *coordinator.context();
+    const auto old = *coordinator.beginAttempt();
     CHECK(coordinator.recordAnalysis(91, AnalysisReadiness::Ready) == CoordinatorApply::Accepted);
     CHECK(coordinator.recordRange(old, RangeReadiness::Ready) == CoordinatorApply::Accepted);
     CHECK(coordinator.deadlineExpired(old) == CoordinatorApply::FallbackRequested);
@@ -96,13 +96,13 @@ TEST_CASE(readiness_coordinator_replacement_rejects_stale_generation_and_resets_
     CHECK(coordinator.recordRange(old, RangeReadiness::Ready) == CoordinatorApply::Stale);
 
     REQUIRE(coordinator.seek({4096, 1024}));
-    const auto current = *coordinator.context();
+    const auto current = *coordinator.beginAttempt();
     CHECK(current.sourceGeneration == 92);
     CHECK(coordinator.recordRange(current, RangeReadiness::Ready) == CoordinatorApply::Accepted);
     CHECK(!coordinator.snapshot().canUseExperimentalTransition());
 }
 
-TEST_CASE(readiness_coordinator_rejects_invalid_ranges_without_changing_epoch) {
+TEST_CASE(readiness_coordinator.rejects_invalid_ranges_without_changing_epoch) {
     WavReadinessCoordinator coordinator;
     CHECK(!coordinator.seek({0, 1}));
     REQUIRE(coordinator.bind(1));
@@ -111,6 +111,49 @@ TEST_CASE(readiness_coordinator_rejects_invalid_ranges_without_changing_epoch) {
     CHECK(coordinator.snapshot().seekEpoch == 0);
     REQUIRE(coordinator.seek({100, 10}));
     CHECK(coordinator.snapshot().seekEpoch == 1);
+}
+
+TEST_CASE(readiness_coordinator.rejects_late_same_seek_range_events) {
+    WavReadinessCoordinator coordinator;
+    REQUIRE(coordinator.bind(1));
+    REQUIRE(coordinator.seek({1000, 512}));
+    const auto earlierAttempt = *coordinator.beginAttempt();
+    REQUIRE(coordinator.recordRange(earlierAttempt, RangeReadiness::WouldBlock) ==
+            CoordinatorApply::Accepted);
+    REQUIRE(coordinator.beginAttempt().has_value());
+    const auto retry = *coordinator.context();
+    REQUIRE(retry.readAttempt != earlierAttempt.readAttempt);
+    REQUIRE(coordinator.recordRange(retry, RangeReadiness::Ready) ==
+            CoordinatorApply::Accepted);
+    REQUIRE(coordinator.recordAnalysis(1, AnalysisReadiness::Ready) ==
+            CoordinatorApply::Accepted);
+    REQUIRE(coordinator.recordDeck(retry, DeckReadiness::Ready) == CoordinatorApply::Accepted);
+    REQUIRE(coordinator.recordTransition(retry, TransitionReadiness::Ready) ==
+            CoordinatorApply::Accepted);
+    REQUIRE(coordinator.snapshot().canUseExperimentalTransition());
+    CHECK(coordinator.recordRange(retry, RangeReadiness::Ready) == CoordinatorApply::Accepted);
+    CHECK(coordinator.recordRange(retry, RangeReadiness::WouldBlock) == CoordinatorApply::Stale);
+    CHECK(coordinator.recordRange(retry, RangeReadiness::Failed) == CoordinatorApply::Stale);
+    CHECK(coordinator.snapshot().canUseExperimentalTransition());
+
+    // A completion from the previous read attempt must not undo readiness or
+    // request fallback after a newer retry already succeeded.
+    CHECK(coordinator.recordRange(earlierAttempt, RangeReadiness::WouldBlock) ==
+          CoordinatorApply::Stale);
+    CHECK(coordinator.recordRange(earlierAttempt, RangeReadiness::Failed) ==
+          CoordinatorApply::Stale);
+    CHECK(coordinator.snapshot().range == RangeReadiness::Ready);
+    CHECK(!coordinator.snapshot().fallbackRequested);
+    CHECK(coordinator.snapshot().canUseExperimentalTransition());
+
+    // A current attempt's own terminal failure is still actionable; it is not
+    // suppressed merely because an earlier attempt for this range succeeded.
+    const auto thirdAttempt = *coordinator.beginAttempt();
+    CHECK(coordinator.recordRange(thirdAttempt, RangeReadiness::Failed) ==
+          CoordinatorApply::FallbackRequested);
+    CHECK(coordinator.snapshot().fallbackCause == FallbackCause::RangeFailure);
+    CHECK(coordinator.recordRange(thirdAttempt, RangeReadiness::Failed) ==
+          CoordinatorApply::FallbackAlreadyRequested);
 }
 
 } // namespace
