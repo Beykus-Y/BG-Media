@@ -306,9 +306,13 @@ TEST_CASE(audio.bounded_wav_seek_snapshot_interleaving_keeps_full_frame) {
     // In this fresh snapshot, every committed frame encodes its revision.
     detail::SeekRequestSnapshot concurrent;
     std::atomic<bool> writerDone{false};
+    std::atomic<bool> readerReady{false};
     std::atomic<std::uint64_t> stableReads{0};
     std::atomic<bool> tornPair{false};
     std::thread reader([&] {
+        const auto initial = concurrent.read();
+        if (initial.stable) stableReads.fetch_add(1, std::memory_order_relaxed);
+        readerReady.store(true, std::memory_order_release);
         while (!writerDone.load(std::memory_order_acquire)) {
             const auto value = concurrent.read();
             if (!value.stable) continue;
@@ -319,6 +323,7 @@ TEST_CASE(audio.bounded_wav_seek_snapshot_interleaving_keeps_full_frame) {
             }
         }
     });
+    while (!readerReady.load(std::memory_order_acquire)) std::this_thread::yield();
     for (std::uint64_t frame = 1; frame <= 20000; ++frame) {
         concurrent.publish(frame);
         if ((frame & 255U) == 0) std::this_thread::yield();
