@@ -43,7 +43,10 @@ target_link_libraries(bgmedia_tests PRIVATE
     bgmedia_test_signals
 )
 if(TARGET bgmedia_miniaudio)
-    target_sources(bgmedia_tests PRIVATE test_flac_window_experiment.cpp)
+    target_sources(bgmedia_tests PRIVATE
+        test_flac_window_experiment.cpp
+        test_bounded_wav_handoff_null.cpp
+    )
     target_include_directories(bgmedia_tests PRIVATE
         ${CMAKE_SOURCE_DIR}/third_party/miniaudio)
     target_link_libraries(bgmedia_tests PRIVATE bgmedia_miniaudio)
@@ -90,6 +93,16 @@ foreach(test_name audio analysis cache pcm_coverage readiness_coordinator sync c
         LABELS "unit"
     )
 endforeach()
+
+if(TARGET bgmedia_miniaudio)
+    add_test(NAME bgmedia.bounded_wav_handoff_null
+             COMMAND bgmedia_tests audio.bounded_wav_handoff_null.)
+    set_tests_properties(bgmedia.bounded_wav_handoff_null PROPERTIES
+        TIMEOUT 20
+        LABELS "integration"
+        SKIP_REGULAR_EXPRESSION "BGMEDIA_NULL_BACKEND_SKIPPED"
+    )
+endif()
 
 if(TARGET bgmedia_vox)
     add_test(NAME bgmedia.vox COMMAND bgmedia_tests vox.)
