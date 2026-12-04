@@ -29,6 +29,10 @@ struct Failure : std::runtime_error {
     explicit Failure(const std::string& message) : std::runtime_error(message) {}
 };
 
+struct Skip : std::runtime_error {
+    explicit Skip(const std::string& message) : std::runtime_error(message) {}
+};
+
 inline void check(bool condition, const char* expression, const char* file, int line) {
     if (!condition) {
         std::ostringstream out;
