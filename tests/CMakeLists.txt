@@ -6,6 +6,7 @@ add_executable(bgmedia_tests
     test_streaming_mock_render.cpp
     test_engine_window_pcm_parity.cpp
     test_bounded_wav_window_render.cpp
+    test_absolute_pcm_window_view.cpp
     test_pcm_coverage.cpp
     test_analysis.cpp
     test_global_analysis_experiment.cpp
@@ -90,6 +91,13 @@ foreach(test_name audio analysis cache pcm_coverage readiness_coordinator sync c
         LABELS "unit"
     )
 endforeach()
+
+add_test(NAME bgmedia.absolute_pcm_window_view
+    COMMAND bgmedia_tests audio.absolute_pcm_view_)
+set_tests_properties(bgmedia.absolute_pcm_window_view PROPERTIES
+    TIMEOUT 120
+    LABELS "unit"
+)
 
 if(TARGET bgmedia_vox)
     add_test(NAME bgmedia.vox COMMAND bgmedia_tests vox.)

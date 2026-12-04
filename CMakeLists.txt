@@ -66,6 +66,7 @@ add_library(bgmedia_core STATIC
     src/audio/experimental/PrefixWavDecoder.cpp
     src/audio/experimental/PcmWindowCache.cpp
     src/audio/experimental/PcmCoverage.cpp
+    src/audio/experimental/AbsolutePcmWindowView.cpp
     src/analysis/Analyzer.cpp
     src/analysis/SpectralAnalysis.cpp
     src/analysis/TempoEstimator.cpp
