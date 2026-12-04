@@ -4,6 +4,7 @@ add_executable(bgmedia_tests
     test_prefix_wav.cpp
     test_readiness_coordinator.cpp
     test_streaming_mock_render.cpp
+    test_engine_window_pcm_parity.cpp
     test_pcm_coverage.cpp
     test_analysis.cpp
     test_global_analysis_experiment.cpp

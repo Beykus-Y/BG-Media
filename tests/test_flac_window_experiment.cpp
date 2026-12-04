@@ -23,6 +23,20 @@ using namespace bgmedia::experimental;
 
 class GrowingFlacBytes final : public ByteSource {
 public:
+    struct Checkpoint {
+        std::size_t calls = 0;
+        std::uint64_t bytes = 0;
+        std::size_t spanCount = 0;
+    };
+    struct ReadStats {
+        std::size_t calls = 0;
+        std::uint64_t bytes = 0;
+        std::uint64_t uniqueBytes = 0;
+        [[nodiscard]] std::uint64_t rereadBytes() const noexcept {
+            return bytes - uniqueBytes;
+        }
+    };
+
     explicit GrowingFlacBytes(std::vector<std::byte> bytes)
         : bytes_(std::move(bytes)) {}
 
@@ -39,6 +53,7 @@ public:
                     std::stop_token stop = {}) override {
         ++readCalls_;
         if (stop.stop_requested()) return {ReadStatus::Cancelled, 0};
+        if (cancelArmed_) return {ReadStatus::Cancelled, 0};
         if (destination.empty()) return {ReadStatus::Ok, 0};
         if (offset > std::numeric_limits<std::uint64_t>::max() - destination.size()) {
             return {ReadStatus::Error, 0};
@@ -54,6 +69,10 @@ public:
             std::min<std::uint64_t>(remaining, destination.size()));
         std::copy_n(bytes_.begin() + static_cast<std::ptrdiff_t>(offset), count,
                     destination.begin());
+        if (count != 0) {
+            bytesRead_ += count;
+            readSpans_.emplace_back(offset, offset + count);
+        }
         if (count == destination.size()) return {ReadStatus::Ok, count};
 
         const std::uint64_t end = offset + count;
@@ -64,13 +83,44 @@ public:
     }
 
     void note(ReadStatus status) noexcept {
-        if (status != ReadStatus::Ok && callbackStatus_ == ReadStatus::Ok) {
+        // A decoder may probe EOF while seeking. Keep actionable shortage,
+        // cancellation and hard failures above that benign EOF observation.
+        if (status == ReadStatus::Cancelled || status == ReadStatus::WouldBlock ||
+            status == ReadStatus::Error || status == ReadStatus::Unsupported ||
+            callbackStatus_ == ReadStatus::Ok) {
             callbackStatus_ = status;
         }
     }
     void clearCallbackStatus() noexcept { callbackStatus_ = ReadStatus::Ok; }
     [[nodiscard]] ReadStatus callbackStatus() const noexcept { return callbackStatus_; }
     [[nodiscard]] std::size_t readCalls() const noexcept { return readCalls_; }
+    void armCancellation() noexcept { cancelArmed_ = true; }
+    void clearCancellation() noexcept { cancelArmed_ = false; }
+    [[nodiscard]] Checkpoint checkpoint() const noexcept {
+        return {readCalls_, bytesRead_, readSpans_.size()};
+    }
+    [[nodiscard]] ReadStats statsSince(Checkpoint checkpoint) const {
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> spans(
+            readSpans_.begin() + static_cast<std::ptrdiff_t>(checkpoint.spanCount),
+            readSpans_.end());
+        std::sort(spans.begin(), spans.end());
+        std::uint64_t unique = 0;
+        if (!spans.empty()) {
+            auto begin = spans.front().first;
+            auto end = spans.front().second;
+            for (std::size_t i = 1; i < spans.size(); ++i) {
+                if (spans[i].first > end) {
+                    unique += end - begin;
+                    begin = spans[i].first;
+                    end = spans[i].second;
+                } else {
+                    end = std::max(end, spans[i].second);
+                }
+            }
+            unique += end - begin;
+        }
+        return {readCalls_ - checkpoint.calls, bytesRead_ - checkpoint.bytes, unique};
+    }
 
 private:
     bool atFinalEnd(std::uint64_t offset) const noexcept {
@@ -81,6 +131,9 @@ private:
     SourceExtent extent_{};
     ReadStatus callbackStatus_ = ReadStatus::Ok;
     std::size_t readCalls_ = 0;
+    std::uint64_t bytesRead_ = 0;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> readSpans_;
+    bool cancelArmed_ = false;
 };
 
 struct VfsContext {
@@ -199,8 +252,20 @@ struct RangeResult {
     std::vector<float> samples;
 };
 
+const char* readStatusName(ReadStatus status) noexcept {
+    switch (status) {
+    case ReadStatus::Ok: return "Ok";
+    case ReadStatus::WouldBlock: return "WouldBlock";
+    case ReadStatus::EndOfFile: return "EndOfFile";
+    case ReadStatus::Cancelled: return "Cancelled";
+    case ReadStatus::Error: return "Error";
+    case ReadStatus::Unsupported: return "Unsupported";
+    }
+    return "Unknown";
+}
+
 RangeResult readWindow(GrowingFlacBytes& source, std::uint64_t startFrame,
-                       std::uint64_t frameCount) {
+                       std::uint64_t frameCount, bool cancelBeforeSeek = false) {
     RangeResult result;
     auto context = makeVfs(source);
     DecoderSession session;
@@ -213,6 +278,7 @@ RangeResult readWindow(GrowingFlacBytes& source, std::uint64_t startFrame,
     }
     session.initialized = true;
 
+    if (cancelBeforeSeek) source.armCancellation();
     source.clearCallbackStatus();
     result.seekSucceeded = ma_decoder_seek_to_pcm_frame(
         &session.decoder, startFrame) == MA_SUCCESS;
@@ -343,4 +409,147 @@ TEST_CASE(audio.flac_position_windows_growth_and_shortage) {
               << " partial_callback_status=WouldBlock"
               << " retry_recreated_exact=1 truncated_callback_status=EndOfFile"
               << " decoder_exposes_status=0\n";
+}
+
+TEST_CASE(audio.flac_same_window_reopen_read_byte_accounting) {
+    using namespace bgmedia;
+    const auto fixture = std::filesystem::path(BGMEDIA_TEST_FIXTURE_DIR) /
+                         "flac_window_synthetic.flac";
+    const auto bytes = readFile(fixture);
+    const auto oracle = MiniaudioDecoder{}.decode(fixture);
+    REQUIRE(oracle.ok);
+    const auto totalFrames = oracle.audio.frameCount();
+    const auto firstAudioByte = firstAudioFrameOffset(bytes);
+    const auto target = totalFrames * 3 / 4;
+    constexpr std::uint64_t requestedFrames = 1024;
+    REQUIRE(target + requestedFrames < totalFrames);
+
+    GrowingFlacBytes growing(bytes);
+    const std::uint64_t firstPrefix = firstAudioByte + 256;
+    const std::uint64_t growths[] = {
+        firstPrefix,
+        std::max<std::uint64_t>(firstPrefix, bytes.size() / 2),
+        std::max<std::uint64_t>(firstPrefix, bytes.size() * 3 / 4),
+        bytes.size(),
+    };
+    growing.publish(growths[0], false, bytes.size());
+    const auto seriesStart = growing.checkpoint();
+    std::uint64_t attempt = 0;
+    for (std::size_t growthIndex = 0; growthIndex < std::size(growths); ++growthIndex) {
+        const auto available = growths[growthIndex];
+        if (growthIndex != 0) {
+            growing.publish(available, available == bytes.size(), bytes.size());
+        }
+        const auto attemptStart = growing.checkpoint();
+        const auto result = readWindow(growing, target, requestedFrames);
+        const auto attemptStats = growing.statsSince(attemptStart);
+        ++attempt;
+        REQUIRE(result.opened);
+        CHECK(result.framesRead <= requestedFrames);
+        if (result.framesRead != 0) {
+            const auto oracleStart = oracle.audio.samples.begin() +
+                static_cast<std::ptrdiff_t>(target * oracle.audio.channels);
+            CHECK(result.samples.size() == result.framesRead * oracle.audio.channels);
+            CHECK(std::equal(result.samples.begin(), result.samples.end(), oracleStart));
+        }
+        // Every attempt targets the same PCM range with a fresh decoder open.
+        if (attempt == std::size(growths)) {
+            REQUIRE(result.seekSucceeded);
+            REQUIRE(result.framesRead == requestedFrames);
+            CHECK(result.callbackStatus == ReadStatus::Ok);
+            CHECK(std::equal(result.samples.begin(), result.samples.end(),
+                oracle.audio.samples.begin() + static_cast<std::ptrdiff_t>(
+                    target * oracle.audio.channels)));
+        }
+        std::cout << "FLAC growth reopen: attempt=" << attempt
+                  << " available_bytes=" << available
+                  << " status=" << readStatusName(result.callbackStatus)
+                  << " seek=" << result.seekSucceeded
+                  << " frames=" << result.framesRead
+                  << " read_calls=" << attemptStats.calls
+                  << " source_bytes=" << attemptStats.bytes
+                  << " unique_bytes=" << attemptStats.uniqueBytes
+                  << " reread_bytes=" << attemptStats.rereadBytes() << '\n';
+    }
+    const auto series = growing.statsSince(seriesStart);
+    CHECK(attempt == 4);
+    std::cout << "FLAC growth total: opens=" << attempt
+              << " growths=3 read_calls=" << series.calls
+              << " source_bytes=" << series.bytes
+              << " unique_bytes=" << series.uniqueBytes
+              << " reread_bytes=" << series.rereadBytes() << '\n';
+}
+
+TEST_CASE(audio.flac_known_length_truncation_cancel_and_declared_eof) {
+    using namespace bgmedia;
+    const auto fixture = std::filesystem::path(BGMEDIA_TEST_FIXTURE_DIR) /
+                         "flac_window_synthetic.flac";
+    const auto bytes = readFile(fixture);
+    const auto oracle = MiniaudioDecoder{}.decode(fixture);
+    REQUIRE(oracle.ok);
+    const auto totalFrames = oracle.audio.frameCount();
+    const auto firstAudioByte = firstAudioFrameOffset(bytes);
+    const auto target = totalFrames * 3 / 4;
+    constexpr std::uint64_t requestedFrames = 1024;
+    const std::uint64_t cutInsideStream = firstAudioByte + 256;
+    REQUIRE(target + requestedFrames <= totalFrames);
+    REQUIRE(target < totalFrames);
+
+    GrowingFlacBytes waiting(bytes);
+    waiting.publish(cutInsideStream, false, bytes.size());
+    const auto blocked = readWindow(waiting, target, requestedFrames);
+    REQUIRE(blocked.opened);
+    CHECK(blocked.callbackStatus == ReadStatus::WouldBlock);
+    CHECK(!blocked.seekSucceeded || blocked.framesRead < requestedFrames);
+
+    // Same available prefix and declared full-file size, but final=true: EOF
+    // is reported inside the known FLAC stream, not at its declared end.
+    GrowingFlacBytes truncatedKnownLength(bytes);
+    truncatedKnownLength.publish(cutInsideStream, true, bytes.size());
+    const auto truncated = readWindow(truncatedKnownLength, target, requestedFrames);
+    REQUIRE(truncated.opened);
+    CHECK(truncated.callbackStatus == ReadStatus::EndOfFile);
+    CHECK(!truncated.seekSucceeded || truncated.framesRead < requestedFrames);
+    CHECK(blocked.seekSucceeded == truncated.seekSucceeded);
+    CHECK(blocked.framesRead == truncated.framesRead);
+
+    // Cancellation is delivered by the cooperative source callback; the
+    // backend may surface only a failed/short operation, so the side status
+    // remains necessary. Clear cancellation and reopen to prove clean PCM.
+    GrowingFlacBytes cancelledSource(bytes);
+    cancelledSource.publish(bytes.size(), true, bytes.size());
+    const auto cancelled = readWindow(cancelledSource, target, requestedFrames, true);
+    REQUIRE(cancelled.opened);
+    CHECK(cancelled.callbackStatus == ReadStatus::Cancelled);
+    CHECK(cancelled.framesRead < requestedFrames);
+    cancelledSource.clearCancellation();
+    const auto afterCancel = readWindow(cancelledSource, target, requestedFrames);
+    REQUIRE(afterCancel.opened && afterCancel.seekSucceeded);
+    REQUIRE(afterCancel.framesRead == requestedFrames);
+    CHECK(std::equal(afterCancel.samples.begin(), afterCancel.samples.end(),
+        oracle.audio.samples.begin() + static_cast<std::ptrdiff_t>(
+            target * oracle.audio.channels)));
+
+    // A request exactly at the declared PCM end is a legal empty read. It is
+    // different from an EOF callback inside the declared compressed length.
+    GrowingFlacBytes complete(bytes);
+    complete.publish(bytes.size(), true, bytes.size());
+    const auto atEnd = readWindow(complete, totalFrames, 1);
+    REQUIRE(atEnd.opened && atEnd.seekSucceeded);
+    CHECK(atEnd.framesRead == 0);
+    CHECK(atEnd.samples.empty());
+    CHECK(atEnd.callbackStatus == ReadStatus::EndOfFile);
+    std::cout << "FLAC EOF boundary: declared_frames=" << totalFrames
+              << " at_declared_end_frames_read=" << atEnd.framesRead
+              << " callback_status=" << readStatusName(atEnd.callbackStatus)
+              << " truncated_request_start=" << target
+              << " truncated_request_count=" << requestedFrames
+              << " truncated_known_length_status=" << readStatusName(truncated.callbackStatus)
+              << " truncated_window_frames=" << truncated.framesRead
+              << " cancelled_status=" << readStatusName(cancelled.callbackStatus)
+              << " retry_exact=" << (afterCancel.samples == std::vector<float>(
+                    oracle.audio.samples.begin() + static_cast<std::ptrdiff_t>(
+                        target * oracle.audio.channels),
+                    oracle.audio.samples.begin() + static_cast<std::ptrdiff_t>(
+                        (target + requestedFrames) * oracle.audio.channels))) << '\n';
 }
