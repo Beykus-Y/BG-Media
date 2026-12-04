@@ -30,7 +30,7 @@ struct AbsolutePcmMetadata {
     bool final = false;
 };
 
-struct AbsolutePcmViewBuild;
+class AbsolutePcmViewBuild;
 [[nodiscard]] AbsolutePcmViewBuild buildAbsolutePcmWindowView(
     AbsolutePcmMetadata metadata, PcmCoverageProof proof);
 
