@@ -37,6 +37,15 @@ if(BGMEDIA_BUILD_MINIAUDIO)
         target_link_libraries(bgmedia_mix_qa PRIVATE shell32)
     endif()
 
+    # Offline session readiness/transport baseline using the real loader.
+    add_executable(bgmedia_mix_session_baseline mix_session_baseline/main.cpp)
+    target_link_libraries(bgmedia_mix_session_baseline PRIVATE bgmedia_miniaudio)
+    target_include_directories(bgmedia_mix_session_baseline PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_compile_options(bgmedia_mix_session_baseline PRIVATE ${BGMEDIA_WARNING_FLAGS})
+    if(WIN32)
+        target_link_libraries(bgmedia_mix_session_baseline PRIVATE shell32)
+    endif()
+
     # Batch listening-test renderer: real BG Beat + planner + engine, WAV out.
     add_executable(bgmedia_mix_listening
         mix_listening/main.cpp
