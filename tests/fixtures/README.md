@@ -6,6 +6,16 @@ The files here are **original synthetic test signals**, not third-party music.
 44.1 kHz, stereo excerpt of the synthetic 123 BPM click track. They exist to
 exercise miniaudio's WAV, MP3 and FLAC paths in `audio.miniaudio_decodes_wav_mp3_flac`.
 
+`flac_window_synthetic.flac` is a one-second, mono, 44.1 kHz excerpt of that
+same synthetic signal. It is a small positional FLAC test source for the P7b
+experiment and contains no third-party music. Regenerate it with:
+
+```sh
+ffmpeg -y -i tests/fixtures/decode_123.wav -t 1 -ac 1 -ar 44100 \
+  -c:a flac -compression_level 12 -blocksize 4096 \
+  tests/fixtures/flac_window_synthetic.flac
+```
+
 The full analysis corpus is generated at test/runtime by
 `tools/support/SyntheticSignals.cpp` and is not committed as large WAV files.
 Use `bgmedia_fixturegen` to write the same material for manual listening:
