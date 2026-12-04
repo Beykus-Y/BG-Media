@@ -7,6 +7,7 @@ add_executable(bgmedia_tests
     test_engine_window_pcm_parity.cpp
     test_bounded_wav_window_render.cpp
     test_absolute_pcm_window_view.cpp
+    test_p6i_wav_ready_render_integration.cpp
     test_pcm_coverage.cpp
     test_analysis.cpp
     test_global_analysis_experiment.cpp
