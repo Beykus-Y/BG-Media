@@ -568,13 +568,20 @@ TEST_CASE(audio.render_window_epoch_lifetime_and_backpressure) {
     epochs.setGeneration(b.owner->generation());
     CHECK(epochs.publish(b.owner) == Status::Ok);
     REQUIRE(epochs.beginEpoch() == b.owner.get());
+    CHECK(epochs.publish(b.owner) == Status::Ok); // second queued slot survives stop
     epochs.requestStop();
     CHECK(epochs.publish(b.owner) == Status::Stopped);
+    auto last = std::weak_ptr<const PcmWindow>(b.owner);
+    b = {};
+    cache.bind(nullptr);
     epochs.reclaim(); // stop cannot invalidate the borrowed pointer
     epochs.endEpoch();
     CHECK(epochs.beginEpoch() == nullptr);
     epochs.endEpoch();
+    CHECK(!last.expired());
     epochs.clearAfterJoin(); // simulated consumer now quiescent
+    CHECK(last.expired());
+    CHECK(cache.retainedBytes() == 0);
 }
 
 TEST_CASE(audio.render_window_epoch_threaded_stress) {
