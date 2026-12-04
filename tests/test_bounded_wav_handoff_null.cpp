@@ -153,13 +153,15 @@ void progressiveCallback(ma_device* device, void* output, const void*,
 
 struct LegacyOwner {
     LegacyOwner(const std::vector<float>& samples, EventOrder& order,
-                std::atomic<unsigned>& oldActive)
-        : samples(samples), order(order), oldActive(oldActive) {}
+                std::atomic<unsigned>& oldActive, std::size_t resumeFrame)
+        : samples(samples), order(order), oldActive(oldActive),
+          cursor(resumeFrame) {}
 
     const std::vector<float>& samples;
     EventOrder& order;
     std::atomic<unsigned>& oldActive;
-    std::atomic<std::size_t> cursor{0};
+    std::atomic<std::size_t> cursor;
+    std::atomic<std::size_t> firstStartFrame{0};
     std::atomic<unsigned> callbacks{0};
     std::atomic<unsigned> oldActiveAtFirst{99};
     std::atomic<std::uint64_t> firstCallbackSequence{0};
@@ -184,12 +186,16 @@ void legacyFullRouteCallback(ma_device* device, void* output, const void*,
     if (call == 0) {
         owner->oldActiveAtFirst.store(owner->oldActive.load(std::memory_order_acquire),
                                       std::memory_order_release);
+        owner->firstStartFrame.store(start, std::memory_order_relaxed);
         owner->firstBlockMatches.store(
-            count <= owner->samples.size() &&
-                std::equal(out, out + count, owner->samples.begin()),
-            std::memory_order_release);
-        owner->firstCallbackSequence.store(owner->order.mark(),
-                                           std::memory_order_release);
+            count != 0 && available == count &&
+                std::equal(out, out + count, owner->samples.data() + start),
+            std::memory_order_relaxed);
+        {
+            std::lock_guard lock(owner->mutex);
+            owner->firstCallbackSequence.store(owner->order.mark(),
+                                               std::memory_order_release);
+        }
         owner->changed.notify_all();
     }
 }
@@ -345,6 +351,9 @@ TEST_CASE(audio.bounded_wav_handoff_null.real_device_stop_orders_fallback) {
             oldOwner->lastExitSequence.load(std::memory_order_acquire);
         const auto oldActiveAtStop = oldOwner->active.load(std::memory_order_acquire);
         const bool ownerAliveAtStop = !oldOwnerDestroyed.load(std::memory_order_acquire);
+        // The old callback is quiescent; the renderer cursor is the first
+        // frame it has not already handed to the device.
+        const auto resumeFrame = static_cast<std::size_t>(renderer.cursor());
 
         progressiveDevice.close();
         renderer.shutdownAfterRenderJoin();
@@ -353,7 +362,7 @@ TEST_CASE(audio.bounded_wav_handoff_null.real_device_stop_orders_fallback) {
             !oldOwnerDestroyed.load(std::memory_order_acquire);
 
         route = Route::Legacy;
-        LegacyOwner legacyOwner(wav.fullRoute, order, oldOwner->active);
+        LegacyOwner legacyOwner(wav.fullRoute, order, oldOwner->active, resumeFrame);
         NullPlaybackDevice legacyDevice;
         ++fallbackStarts;
         const ma_result legacyStart =
@@ -362,7 +371,9 @@ TEST_CASE(audio.bounded_wav_handoff_null.real_device_stop_orders_fallback) {
         if (legacyStart == MA_SUCCESS) {
             std::unique_lock lock(legacyOwner.mutex);
             newCallbackObserved = legacyOwner.changed.wait_for(
-                lock, 3s, [&] { return legacyOwner.callbacks.load() > 0; });
+                lock, 3s, [&] {
+                    return legacyOwner.firstCallbackSequence.load(std::memory_order_acquire) != 0;
+                });
         }
         const auto newSequence =
             legacyOwner.firstCallbackSequence.load(std::memory_order_acquire);
@@ -370,8 +381,10 @@ TEST_CASE(audio.bounded_wav_handoff_null.real_device_stop_orders_fallback) {
         const bool noOverlap = legacyOwner.oldActiveAtFirst.load() == 0;
         const bool ordered = oldExitSequence < stopSequence &&
                              stopSequence < newSequence;
+        const auto firstFullFrame =
+            legacyOwner.firstStartFrame.load(std::memory_order_relaxed);
         const bool firstFullBlockExact =
-            legacyOwner.firstBlockMatches.load(std::memory_order_acquire);
+            legacyOwner.firstBlockMatches.load(std::memory_order_relaxed);
         legacyDevice.close();
         oldOwner.reset();
         const bool ownerReleasedAfterUninit =
@@ -386,6 +399,9 @@ TEST_CASE(audio.bounded_wav_handoff_null.real_device_stop_orders_fallback) {
         CHECK(ordered);
         CHECK(noOverlap);
         CHECK(newCallbackObserved);
+        CHECK(resumeFrame == kFrames); // old route rendered exactly one PCM block
+        CHECK(firstFullFrame != 0);   // a legacy restart from the beginning is wrong
+        CHECK(firstFullFrame == resumeFrame);
         CHECK(firstFullBlockExact);
         return true;
     };
@@ -407,6 +423,7 @@ TEST_CASE(audio.bounded_wav_handoff_null.real_device_stop_orders_fallback) {
     CHECK(ignoredLateReady == 1);
     CHECK(route == Route::Legacy);
     std::cout << "headless Null handoff: partial_exact=1 old_exit_before_new=1"
-              << " legacy_starts=1 duplicate_fallback=ignored"
+              << " legacy_starts=1 legacy_start_frame=" << kFrames
+              << " duplicate_fallback=ignored"
               << " late_ready=ignored physical_silence=not_tested\n";
 }
