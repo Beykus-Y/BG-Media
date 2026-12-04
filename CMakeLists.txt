@@ -62,6 +62,8 @@ add_subdirectory(third_party/kissfft)
 add_library(bgmedia_core STATIC
     src/audio/AudioData.cpp
     src/audio/WavDecoder.cpp
+    src/audio/experimental/ByteSource.cpp
+    src/audio/experimental/PrefixWavDecoder.cpp
     src/analysis/Analyzer.cpp
     src/analysis/SpectralAnalysis.cpp
     src/analysis/TempoEstimator.cpp

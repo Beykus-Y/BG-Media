@@ -1,6 +1,7 @@
 add_executable(bgmedia_tests
     test_main.cpp
     test_audio.cpp
+    test_prefix_wav.cpp
     test_analysis.cpp
     test_cache.cpp
     test_sync.cpp
