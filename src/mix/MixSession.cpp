@@ -651,7 +651,13 @@ void MixSession::serviceDecks() {
         if (item) {
             const DeckId deck = installA ? DeckId::A : DeckId::B;
             installDeck(deck, *item);
-            if (deck == DeckId::A) {
+            // After B reaches EOF, publish A as the successor without making
+            // it master yet. EOF promotion can then retire the ended B deck
+            // after the render snapshot confirms that A is loaded.
+            const bool deferToEofPromotion =
+                deck == DeckId::A && autoQueue_ && snap.master == DeckId::B &&
+                snap.decks[1].loaded && snap.decks[1].ended && !snap.decks[1].playing;
+            if (deck == DeckId::A && !deferToEofPromotion) {
                 currentId_ = item->id;
             }
             // Only the very first usable track may auto-start. Refilling the
@@ -659,7 +665,8 @@ void MixSession::serviceDecks() {
             // track is still playing and owns the master role.
             const bool anyPlaying = snap.decks[0].playing ||
                                     snap.decks[1].playing;
-            if (autoPlay_ && deck == DeckId::A && !anyPlaying && !snap.paused) {
+            if (autoPlay_ && deck == DeckId::A && !anyPlaying && !snap.paused &&
+                !deferToEofPromotion) {
                 engine_.play(DeckId::A);
                 engine_.setMaster(DeckId::A);
             }
