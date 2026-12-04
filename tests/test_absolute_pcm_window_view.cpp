@@ -77,30 +77,33 @@ void runParity(std::uint16_t channels) {
     REQUIRE(decoded.audio.channels == channels);
     REQUIRE(decoded.audio.frameCount() == frames);
 
-    auto source = std::make_shared<LocalPrefixSource>(fixture.path);
-    const auto totalBytes = std::filesystem::file_size(fixture.path);
-    REQUIRE(source->publish({totalBytes, totalBytes, true}));
-    PcmWindowCache cache(8192);
-    cache.bind(source);
+    std::optional<AbsolutePcmWindowView> persistentView;
+    std::uint64_t generation = 0;
     constexpr std::uint64_t base = 12000;
-    auto left = cache.read(base - 2, 10);
-    auto right = cache.read(base + 6, 8);
-    REQUIRE(left.status == WindowStatus::Ok && left.owner);
-    REQUIRE(right.status == WindowStatus::Ok && right.owner);
-    const auto generation = left.owner->generation();
-    REQUIRE(right.owner->generation() == generation);
-    const std::shared_ptr<const PcmWindow> snapshots[] = {left.owner, right.owner};
-    auto proof = provePcmCoverage(generation, {base, 6, 2, 4}, snapshots);
-    REQUIRE(proof.status == PcmCoverageStatus::Covered);
-    REQUIRE(proof.required.begin == base - 2);
-    REQUIRE(proof.required.end == base + 10);
-    AbsolutePcmMetadata metadata{generation, rate, channels, frames, true};
-    auto built = buildAbsolutePcmWindowView(metadata, std::move(proof));
-    REQUIRE(built.status == AbsolutePcmViewStatus::Ready && built.view);
-    const auto view = std::move(*built.view);
-    left = {};
-    right = {};
-    cache.bind(nullptr); // view's proof owns the immutable snapshots past cache lifetime
+    {
+        auto source = std::make_shared<LocalPrefixSource>(fixture.path);
+        const auto totalBytes = std::filesystem::file_size(fixture.path);
+        REQUIRE(source->publish({totalBytes, totalBytes, true}));
+        PcmWindowCache cache(8192);
+        cache.bind(source);
+        auto left = cache.read(base - 2, 10);
+        auto right = cache.read(base + 6, 8);
+        REQUIRE(left.status == WindowStatus::Ok && left.owner);
+        REQUIRE(right.status == WindowStatus::Ok && right.owner);
+        generation = left.owner->generation();
+        REQUIRE(right.owner->generation() == generation);
+        const std::shared_ptr<const PcmWindow> snapshots[] = {left.owner, right.owner};
+        auto proof = provePcmCoverage(generation, {base, 6, 2, 4}, snapshots);
+        REQUIRE(proof.status == PcmCoverageStatus::Covered);
+        REQUIRE(proof.required.begin == base - 2);
+        REQUIRE(proof.required.end == base + 10);
+        AbsolutePcmMetadata metadata{generation, rate, channels, frames, true};
+        auto built = buildAbsolutePcmWindowView(metadata, std::move(proof));
+        REQUIRE(built.status == AbsolutePcmViewStatus::Ready && built.view);
+        persistentView.emplace(std::move(*built.view));
+    } // source, cache and their indexes are destroyed; the view still owns snapshots
+    REQUIRE(persistentView);
+    const auto& view = *persistentView;
 
     // Exact view samples match the independently full-decoded canonical WAV.
     for (std::uint64_t frame = base - 2; frame < base + 10; ++frame) {
