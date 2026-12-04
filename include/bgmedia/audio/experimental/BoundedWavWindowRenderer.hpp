@@ -11,6 +11,73 @@
 
 namespace bgmedia::experimental {
 
+namespace detail {
+
+// Atomic seqlock snapshot for the single control-thread seek writer and the
+// render-thread reader. The frame stays a full uint64_t; sequence and payload
+// are sequentially consistent so a reader cannot combine an old sequence with
+// a newer frame. An in-progress/changing snapshot is deferred in one bounded
+// read attempt. As with any finite sequence counter, fewer than 2^63 complete
+// publishes may occur between a reader's two sequence observations.
+class SeekRequestSnapshot {
+public:
+    struct Read {
+        bool stable = false;
+        std::uint64_t revision = 0;
+        std::uint64_t frame = 0;
+    };
+
+    [[nodiscard]] bool lockFree() const noexcept {
+        return sequence_.is_lock_free() && frame_.is_lock_free();
+    }
+
+    void publish(std::uint64_t frame) noexcept {
+        beginPublish();
+        writeFrame(frame);
+        finishPublish();
+    }
+
+    [[nodiscard]] Read read() const noexcept {
+        return finishRead(beginRead());
+    }
+
+private:
+    friend struct BoundedWavWindowRendererTestProbe;
+
+    [[nodiscard]] std::uint64_t beginRead() const noexcept {
+        return sequence_.load(std::memory_order_seq_cst);
+    }
+
+    [[nodiscard]] Read finishRead(std::uint64_t before) const noexcept {
+        if (before & 1U) return {};
+        const auto frame = frame_.load(std::memory_order_seq_cst);
+        const auto after = sequence_.load(std::memory_order_seq_cst);
+        if (before != after || (after & 1U)) return {};
+        return {true, after, frame};
+    }
+
+    // Split private operations are exposed only to the regression probe so
+    // tests can force the precise publication interleaving deterministically.
+    void beginPublish() noexcept {
+        sequence_.store(writerRevision_ + 1, std::memory_order_seq_cst);
+    }
+    void writeFrame(std::uint64_t frame) noexcept {
+        frame_.store(frame, std::memory_order_seq_cst);
+    }
+    void finishPublish() noexcept {
+        writerRevision_ += 2;
+        sequence_.store(writerRevision_, std::memory_order_seq_cst);
+    }
+
+    std::atomic<std::uint64_t> sequence_{0};
+    std::atomic<std::uint64_t> frame_{0};
+    std::uint64_t writerRevision_ = 0; // control writer only
+};
+
+struct BoundedWavWindowRendererTestProbe;
+
+} // namespace detail
+
 // Experimental sample-copy callback for already-decoded canonical-WAV windows.
 // It is deliberately not a MixEngine, WSOLA, transition, or production host API.
 // One callback consumes exactly one immutable window and advances only on success.
@@ -25,15 +92,16 @@ public:
         NoUsableWindow, // empty queue, stale generation, or stopped handoff
         WindowMismatch,
         InvalidRequest,
-        NotLockFree
+        NotLockFree,
+        SeekDeferred
     };
     using PublishResult = typename RenderWindowEpochs<Capacity>::Publish;
 
     explicit BoundedWavWindowRenderer(std::uint16_t channels,
                                      std::uint32_t sampleRate) noexcept
         : channels_(channels), sampleRate_(sampleRate), epochs_(),
-          lockFree_(epochs_.lockFree() && seekFrame_.is_lock_free() &&
-                    seekSerial_.is_lock_free() && publishedCursor_.is_lock_free()) {}
+          lockFree_(epochs_.lockFree() && seekRequest_.lockFree() &&
+                    publishedCursor_.is_lock_free()) {}
 
     [[nodiscard]] bool lockFree() const noexcept { return lockFree_; }
 
@@ -42,11 +110,10 @@ public:
         epochs_.setGeneration(generation);
     }
 
-    // Single control writer. Render observes the latest request at a callback
-    // boundary; a callback already in flight may finish its old immutable window.
+    // Single control writer. Render observes one coherent latest request per
+    // callback; a request racing the snapshot is deferred to the next callback.
     void requestSeek(std::uint64_t frame) noexcept {
-        seekFrame_.store(frame, std::memory_order_relaxed);
-        seekSerial_.fetch_add(1, std::memory_order_release);
+        seekRequest_.publish(frame);
     }
 
     // Control/publisher thread only. Copies the owner there, never in render().
@@ -72,10 +139,14 @@ public:
             return Result::NotLockFree;
         }
 
-        const auto requestedSerial = seekSerial_.load(std::memory_order_acquire);
-        if (requestedSerial != appliedSeekSerial_) {
-            cursor_ = seekFrame_.load(std::memory_order_relaxed);
-            appliedSeekSerial_ = requestedSerial;
+        const auto request = seekRequest_.read();
+        if (!request.stable) {
+            fillSilence(output, frames);
+            return Result::SeekDeferred;
+        }
+        if (request.revision != appliedSeekRevision_) {
+            cursor_ = request.frame;
+            appliedSeekRevision_ = request.revision;
             publishedCursor_.store(cursor_, std::memory_order_release);
         }
 
@@ -117,6 +188,8 @@ public:
     }
 
 private:
+    friend struct detail::BoundedWavWindowRendererTestProbe;
+
     void fillSilence(float* output, std::size_t frames) const noexcept {
         const std::size_t samples = frames * channels_;
         for (std::size_t i = 0; i < samples; ++i) output[i] = 0.0f;
@@ -126,10 +199,9 @@ private:
     const std::uint32_t sampleRate_;
     RenderWindowEpochs<Capacity> epochs_;
     const bool lockFree_;
-    std::atomic<std::uint64_t> seekFrame_{0};
-    std::atomic<std::uint64_t> seekSerial_{0};
+    detail::SeekRequestSnapshot seekRequest_;
     std::atomic<std::uint64_t> publishedCursor_{0};
-    std::uint64_t appliedSeekSerial_ = 0; // render thread only
+    std::uint64_t appliedSeekRevision_ = 0; // render thread only
     std::uint64_t cursor_ = 0;            // render thread only
 };
 

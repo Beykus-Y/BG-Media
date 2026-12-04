@@ -8,15 +8,48 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <span>
 #include <thread>
 #include <type_traits>
 #include <utility>
+
+namespace bgmedia::experimental::detail {
+struct BoundedWavWindowRendererTestProbe {
+    static std::uint64_t beginRead(const SeekRequestSnapshot& snapshot) noexcept {
+        return snapshot.beginRead();
+    }
+    static SeekRequestSnapshot::Read finishRead(
+        const SeekRequestSnapshot& snapshot, std::uint64_t before) noexcept {
+        return snapshot.finishRead(before);
+    }
+    static void beginPublish(SeekRequestSnapshot& snapshot) noexcept {
+        snapshot.beginPublish();
+    }
+    static void writeFrame(SeekRequestSnapshot& snapshot,
+                           std::uint64_t frame) noexcept {
+        snapshot.writeFrame(frame);
+    }
+    static void finishPublish(SeekRequestSnapshot& snapshot) noexcept {
+        snapshot.finishPublish();
+    }
+    template <typename Renderer>
+    static void beginSeekPublish(Renderer& renderer, std::uint64_t frame) noexcept {
+        renderer.seekRequest_.beginPublish();
+        renderer.seekRequest_.writeFrame(frame);
+    }
+    template <typename Renderer>
+    static void finishSeekPublish(Renderer& renderer) noexcept {
+        renderer.seekRequest_.finishPublish();
+    }
+};
+} // namespace bgmedia::experimental::detail
 
 namespace {
 using namespace bgmedia;
@@ -182,6 +215,16 @@ TEST_CASE(audio.bounded_wav_window_callback_progressive_rollover_shortage_seek_s
     cache.bind(source);
     ++sourceGeneration;
     renderer.setGeneration(sourceGeneration);
+    const auto cursorBeforeDeferredSeek = renderer.cursor();
+    detail::BoundedWavWindowRendererTestProbe::beginSeekPublish(
+        renderer, 3 * kBlockFrames);
+    output.fill(0.75f);
+    CHECK(renderer.render(output.data(), output.size()) == Renderer::Result::SeekDeferred);
+    CHECK(std::all_of(output.begin(), output.end(), [](float v) { return v == 0.0f; }));
+    CHECK(renderer.cursor() == cursorBeforeDeferredSeek);
+    detail::BoundedWavWindowRendererTestProbe::finishSeekPublish(renderer);
+    // Two close requests are last-writer-wins and each gets one revision.
+    renderer.requestSeek(3 * kBlockFrames);
     renderer.requestSeek(4 * kBlockFrames);
     publishPrefix(*source, publishedBytesForFrame(5 * kBlockFrames), totalBytes);
     auto afterSeek = readOnWorker(cache, sourceGeneration,
@@ -202,6 +245,17 @@ TEST_CASE(audio.bounded_wav_window_callback_progressive_rollover_shortage_seek_s
     compareBlock(output.data(), oracle.audio, 4 * kBlockFrames, kBlockFrames);
     CHECK(renderer.cursor() == 5 * kBlockFrames);
     renderer.reclaim();
+
+    publishPrefix(*source, publishedBytesForFrame(6 * kBlockFrames), totalBytes);
+    auto nextAfterSeek = readOnWorker(cache, sourceGeneration,
+                                      5 * kBlockFrames, kBlockFrames);
+    REQUIRE(nextAfterSeek.coverage.status == PcmCoverageStatus::Covered);
+    CHECK(renderer.publish(nextAfterSeek.read.owner) == Renderer::PublishResult::Ok);
+    nextAfterSeek = {};
+    CHECK(renderer.render(output.data(), output.size()) == Renderer::Result::Rendered);
+    compareBlock(output.data(), oracle.audio, 5 * kBlockFrames, kBlockFrames);
+    CHECK(renderer.cursor() == 6 * kBlockFrames); // seek revision was not reapplied
+    renderer.reclaim();
     CHECK(!source->extent().final);
 
     std::cout << "P6f bounded WAV callback: rate=" << oracle.audio.sampleRate
@@ -211,4 +265,66 @@ TEST_CASE(audio.bounded_wav_window_callback_progressive_rollover_shortage_seek_s
               << " stale_generation_rejected=1 source_final=0"
               << " underruns_are_not_latency_samples=1\n";
     renderer.shutdownAfterRenderJoin();
+}
+
+TEST_CASE(audio.bounded_wav_seek_snapshot_interleaving_keeps_full_frame) {
+    using Probe = detail::BoundedWavWindowRendererTestProbe;
+    detail::SeekRequestSnapshot snapshot;
+    REQUIRE(snapshot.lockFree());
+    snapshot.publish(41);
+
+    // Reader observes revision N; the sole writer starts N+1 and changes the
+    // frame before publishing its even revision. Validation must defer rather
+    // than accept the new frame under the old revision.
+    const auto oldRevision = Probe::beginRead(snapshot);
+    REQUIRE(oldRevision == 2);
+    Probe::beginPublish(snapshot);
+    Probe::writeFrame(snapshot, std::numeric_limits<std::uint64_t>::max());
+    const auto raced = Probe::finishRead(snapshot, oldRevision);
+    CHECK(!raced.stable);
+    Probe::finishPublish(snapshot);
+
+    const auto committed = snapshot.read();
+    REQUIRE(committed.stable);
+    CHECK(committed.revision == 4);
+    CHECK(committed.frame == std::numeric_limits<std::uint64_t>::max());
+    const auto repeated = snapshot.read();
+    CHECK(repeated.stable);
+    CHECK(repeated.revision == committed.revision);
+    CHECK(repeated.frame == committed.frame);
+
+    // Two nearby publications preserve all 64 frame bits and expose only the
+    // latest coherent request; no packing/truncation is used.
+    snapshot.publish(0x8000000000000001ULL);
+    snapshot.publish(0xFFFFFFFFFFFFFFFEULL);
+    const auto latest = snapshot.read();
+    CHECK(latest.stable);
+    CHECK(latest.revision == 8);
+    CHECK(latest.frame == 0xFFFFFFFFFFFFFFFEULL);
+
+    // Exercise the same single-writer/multiple-reader overlap on real threads.
+    // In this fresh snapshot, every committed frame encodes its revision.
+    detail::SeekRequestSnapshot concurrent;
+    std::atomic<bool> writerDone{false};
+    std::atomic<std::uint64_t> stableReads{0};
+    std::atomic<bool> tornPair{false};
+    std::thread reader([&] {
+        while (!writerDone.load(std::memory_order_acquire)) {
+            const auto value = concurrent.read();
+            if (!value.stable) continue;
+            stableReads.fetch_add(1, std::memory_order_relaxed);
+            if (value.frame != value.revision / 2) {
+                tornPair.store(true, std::memory_order_relaxed);
+                break;
+            }
+        }
+    });
+    for (std::uint64_t frame = 1; frame <= 20000; ++frame) {
+        concurrent.publish(frame);
+        if ((frame & 255U) == 0) std::this_thread::yield();
+    }
+    writerDone.store(true, std::memory_order_release);
+    reader.join();
+    CHECK(stableReads.load(std::memory_order_relaxed) > 0);
+    CHECK(!tornPair.load(std::memory_order_relaxed));
 }
