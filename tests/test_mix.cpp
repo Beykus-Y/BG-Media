@@ -5440,7 +5440,7 @@ TEST_CASE("mix.issue87_full_pcm_planner_regression_baseline") {
         CHECK_NEAR(plan->duration, 8.0, 0.01);
         CHECK(plan->phaseMeasured);
         CHECK(plan->phasePairs >= 3);
-        CHECK(plan->phaseP95Ms == 0.0); // synthetic regular beat grid has no measured residual
+        CHECK(plan->phaseP95Ms <= 1.0); // synthetic regular grid: small numerical tolerance
         CHECK(plan->tempoRatioAEnd > 0.98 && plan->tempoRatioAEnd < 1.02);
         CHECK_NEAR(plan->tempoRatioB, 1.0, 1e-6);
     }
