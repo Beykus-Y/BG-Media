@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <exception>
 #include <filesystem>
 #include <iomanip>
@@ -24,7 +25,11 @@ using Clock = std::chrono::steady_clock;
 constexpr std::size_t kPairs = 31;
 constexpr std::size_t kFrames = 4096;
 constexpr std::size_t kChannels = 2;
+constexpr std::size_t kWindowSamples = kFrames * kChannels;
+constexpr std::uint64_t kHeaderBytes = 44;
+constexpr std::uint64_t kBytesPerFrame = kChannels * sizeof(std::int16_t);
 constexpr std::uint64_t kPrefixBytes = 44 + kFrames * kChannels * 2;
+constexpr float kUnwrittenSample = -123.0f;
 
 struct CountingSource final : ByteSource {
     explicit CountingSource(const std::filesystem::path& path) : source(path) {}
@@ -48,6 +53,23 @@ struct Measurement {
 
 double elapsedUs(Clock::time_point start, Clock::time_point end) {
     return std::chrono::duration<double, std::micro>(end - start).count();
+}
+
+const char* statusName(ReadStatus status) {
+    switch (status) {
+    case ReadStatus::Ok: return "Ok";
+    case ReadStatus::WouldBlock: return "WouldBlock";
+    case ReadStatus::EndOfFile: return "EndOfFile";
+    case ReadStatus::Cancelled: return "Cancelled";
+    case ReadStatus::Error: return "Error";
+    case ReadStatus::Unsupported: return "Unsupported";
+    }
+    return "Unknown";
+}
+
+bool exactPcm(std::span<const float> actual, std::span<const float> expected) {
+    return actual.size() == expected.size() &&
+        std::memcmp(actual.data(), expected.data(), actual.size_bytes()) == 0;
 }
 
 Measurement full(const std::filesystem::path& path, const AudioData& oracle) {
@@ -89,6 +111,108 @@ Measurement prefix(const std::filesystem::path& path, std::uint64_t fileBytes,
     }
     return {elapsedUs(start, stop), samples.size() * sizeof(float),
             samples.capacity() * sizeof(float), source.count};
+}
+
+Measurement finalizedFullWindow(const std::filesystem::path& path,
+                                const AudioData& oracle,
+                                std::span<const float> prefixWindow) {
+    const MiniaudioDecoder decoder;
+    const auto start = Clock::now();
+    const auto result = decoder.decode(path);
+    const auto stop = Clock::now();
+    if (!result.ok || result.audio.sampleRate != oracle.sampleRate ||
+        result.audio.channels != oracle.channels ||
+        result.audio.samples != oracle.samples ||
+        result.audio.samples.size() < prefixWindow.size() ||
+        !exactPcm(prefixWindow,
+                  std::span<const float>(result.audio.samples).first(prefixWindow.size()))) {
+        throw std::runtime_error("final full decode differs bitwise from the prefix window");
+    }
+    return {elapsedUs(start, stop), result.audio.samples.size() * sizeof(float),
+            result.audio.samples.capacity() * sizeof(float), 0};
+}
+
+void stagedAvailability(const std::filesystem::path& path, std::uint64_t fileBytes,
+                        const AudioData& oracle) {
+    CountingSource source(path);
+    PrefixWavDecoder decoder(source);
+    std::vector<float> window(kWindowSamples, kUnwrittenSample);
+
+    if (!source.source.publish({kHeaderBytes - 1, fileBytes, false}))
+        throw std::runtime_error("cannot publish incomplete-header stage");
+    auto started = Clock::now();
+    const auto headerStatus = decoder.open();
+    auto stopped = Clock::now();
+    const auto headerBytes = source.count;
+    if (headerStatus != ReadStatus::WouldBlock || headerBytes != kHeaderBytes - 1 ||
+        decoder.info()) {
+        throw std::runtime_error("incomplete header was not rejected as WouldBlock");
+    }
+    std::cout << "staged,header_43_nonfinal," << kHeaderBytes - 1
+              << ",false," << statusName(headerStatus)
+              << ",not_attempted,0,false," << headerBytes << ','
+              << elapsedUs(started, stopped) << '\n';
+
+    const auto before4095 = source.count;
+    const auto available4095 = kHeaderBytes + 4095 * kBytesPerFrame;
+    if (!source.source.publish({available4095, fileBytes, false}))
+        throw std::runtime_error("cannot publish 4095-frame stage");
+    started = Clock::now();
+    const auto reopened = decoder.open();
+    std::fill(window.begin(), window.end(), kUnwrittenSample);
+    const auto partial = decoder.readFrames(0, window);
+    stopped = Clock::now();
+    const auto partialBytes = source.count - before4095;
+    const auto availableSamples = 4095 * kChannels;
+    if (reopened != ReadStatus::Ok || partial.status != ReadStatus::WouldBlock ||
+        partial.frames != 4095 ||
+        !exactPcm(std::span<const float>(window).first(availableSamples),
+                  std::span<const float>(oracle.samples).first(availableSamples)) ||
+        !std::all_of(window.begin() + static_cast<std::ptrdiff_t>(availableSamples),
+                     window.end(), [](float sample) { return sample == kUnwrittenSample; })) {
+        throw std::runtime_error("4095-frame prefix was incorrectly accepted as a full window");
+    }
+    const bool partialReady = partial.status == ReadStatus::Ok &&
+                              partial.frames == kFrames;
+    if (partialReady) throw std::runtime_error("partial stage was marked ready");
+    std::cout << "staged,pcm_4095_nonfinal," << available4095
+              << ",false," << statusName(reopened) << ',' << statusName(partial.status)
+              << ',' << partial.frames << ',' << (partialReady ? "true" : "false")
+              << ',' << partialBytes << ',' << elapsedUs(started, stopped) << '\n';
+
+    const auto before4096 = source.count;
+    const auto available4096 = kHeaderBytes + kFrames * kBytesPerFrame;
+    if (!source.source.publish({available4096, fileBytes, false}))
+        throw std::runtime_error("cannot publish 4096-frame stage");
+    std::fill(window.begin(), window.end(), kUnwrittenSample);
+    started = Clock::now();
+    const auto complete = decoder.readFrames(0, window);
+    stopped = Clock::now();
+    const auto completeBytes = source.count - before4096;
+    const bool completeReady = complete.status == ReadStatus::Ok &&
+                               complete.frames == kFrames;
+    if (!completeReady ||
+        !exactPcm(window, std::span<const float>(oracle.samples).first(kWindowSamples))) {
+        throw std::runtime_error("4096-frame non-final window failed exact PCM validation");
+    }
+    std::cout << "staged,pcm_4096_nonfinal," << available4096
+              << ",false,already_open," << statusName(complete.status) << ','
+              << complete.frames << ',' << (completeReady ? "true" : "false")
+              << ',' << completeBytes << ',' << elapsedUs(started, stopped) << '\n';
+
+    if (!source.source.publish({fileBytes, fileBytes, true}))
+        throw std::runtime_error("cannot finalize staged source");
+    // The full decoder arm is intentionally deferred until the staged source
+    // is final. It compares the same immutable fixture against the positional
+    // window and the ordinary WAV oracle.
+    const auto finalFull = finalizedFullWindow(path, oracle, window);
+    std::cout << "staged,full_final," << fileBytes
+              << ",true,finalized,Ok," << kFrames << ",true,not_counted,"
+              << finalFull.us << '\n';
+    std::cout << "staged_pcm_oracle=bitwise prefix_vs_full=exact"
+                 " full_decoder_source_bytes=not_measured"
+                 " api_us=local_call_time_not_arrival_latency"
+                 " ready_requires_status_ok_and_exact_4096_frames\n";
 }
 
 void summarize(const char* label, std::array<double, kPairs> samples) {
@@ -151,6 +275,12 @@ int main(int argc, char** argv) {
         std::cout << "pcm_oracle=exact full_source_bytes=not_measured"
                      " total_pcm_peak=not_measured rss=not_measured"
                      " first_sound=not_measured\n";
+        std::cout << "staged_availability,window_frames=" << kFrames
+                  << ",channels=" << kChannels
+                  << ",nonfinal_sequence=header_43,pcm_4095,pcm_4096\n"
+                  << "section,stage,available_bytes,final,open_status,read_status,frames,"
+                     "window_ready,returned_source_bytes,api_us\n";
+        stagedAvailability(path, fileBytes, reference.audio);
     } catch (const std::exception& e) {
         std::cerr << "WAV baseline failed: " << e.what() << '\n';
         return 1;
