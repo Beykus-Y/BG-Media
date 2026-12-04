@@ -41,7 +41,10 @@ target_link_libraries(bgmedia_tests PRIVATE
     bgmedia_test_signals
 )
 if(TARGET bgmedia_miniaudio)
-    target_sources(bgmedia_tests PRIVATE test_flac_window_experiment.cpp)
+    target_sources(bgmedia_tests PRIVATE
+        test_flac_window_experiment.cpp
+        test_miniaudio_stop.cpp
+    )
     target_include_directories(bgmedia_tests PRIVATE
         ${CMAKE_SOURCE_DIR}/third_party/miniaudio)
     target_link_libraries(bgmedia_tests PRIVATE bgmedia_miniaudio)
@@ -70,6 +73,14 @@ if(TARGET bgmedia_vox)
         target_link_libraries(bgmedia_tests PRIVATE bgmedia_vox_whisper)
         target_compile_definitions(bgmedia_tests PRIVATE BGMEDIA_HAVE_VOX_WHISPER=1)
     endif()
+endif()
+
+if(TARGET bgmedia_miniaudio)
+    add_test(NAME bgmedia.miniaudio_stop COMMAND bgmedia_tests miniaudio_stop.)
+    set_tests_properties(bgmedia.miniaudio_stop PROPERTIES
+        TIMEOUT 15
+        LABELS "unit"
+    )
 endif()
 target_include_directories(bgmedia_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/src/motion3 ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/apps/desktop)
 target_compile_definitions(bgmedia_tests PRIVATE
