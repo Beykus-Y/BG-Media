@@ -44,7 +44,11 @@ target_link_libraries(bgmedia_tests PRIVATE
     bgmedia_test_signals
 )
 if(TARGET bgmedia_miniaudio)
-    target_sources(bgmedia_tests PRIVATE test_flac_window_experiment.cpp)
+    target_sources(bgmedia_tests PRIVATE
+        test_flac_window_experiment.cpp
+        test_bounded_wav_handoff_null.cpp
+        test_miniaudio_stop.cpp
+    )
     target_include_directories(bgmedia_tests PRIVATE
         ${CMAKE_SOURCE_DIR}/third_party/miniaudio)
     target_link_libraries(bgmedia_tests PRIVATE bgmedia_miniaudio)
@@ -74,6 +78,14 @@ if(TARGET bgmedia_vox)
         target_compile_definitions(bgmedia_tests PRIVATE BGMEDIA_HAVE_VOX_WHISPER=1)
     endif()
 endif()
+
+if(TARGET bgmedia_miniaudio)
+    add_test(NAME bgmedia.miniaudio_stop COMMAND bgmedia_tests miniaudio_stop.)
+    set_tests_properties(bgmedia.miniaudio_stop PROPERTIES
+        TIMEOUT 15
+        LABELS "unit"
+    )
+endif()
 target_include_directories(bgmedia_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/src/motion3 ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/apps/desktop)
 target_compile_definitions(bgmedia_tests PRIVATE
     BGMEDIA_TEST_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures"
@@ -91,6 +103,16 @@ foreach(test_name audio analysis cache pcm_coverage readiness_coordinator sync c
         LABELS "unit"
     )
 endforeach()
+
+if(TARGET bgmedia_miniaudio)
+    add_test(NAME bgmedia.bounded_wav_handoff_null
+             COMMAND bgmedia_tests audio.bounded_wav_handoff_null.)
+    set_tests_properties(bgmedia.bounded_wav_handoff_null PROPERTIES
+        TIMEOUT 20
+        LABELS "integration"
+        SKIP_REGULAR_EXPRESSION "BGMEDIA_NULL_BACKEND_SKIPPED"
+    )
+endif()
 
 add_test(NAME bgmedia.absolute_pcm_window_view
     COMMAND bgmedia_tests audio.absolute_pcm_view_)

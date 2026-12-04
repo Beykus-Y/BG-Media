@@ -45,6 +45,10 @@ int main(int argc, char** argv) {
             std::cout << "\r[       OK ] " << test.name << " (" << std::fixed
                       << std::setprecision(1) << ms << " ms)\n";
             ++passed;
+        } catch (const bgmedia::test::Skip& skippedTest) {
+            std::cout << "\r[  SKIPPED ] " << test.name << "\n            "
+                      << skippedTest.what() << '\n';
+            ++skipped;
         } catch (const bgmedia::test::Failure& failure) {
             std::cout << "\r[  FAILED  ] " << test.name << "\n            "
                       << failure.what() << '\n';
@@ -68,7 +72,8 @@ int main(int argc, char** argv) {
     const double totalMs = std::chrono::duration<double, std::milli>(
                                std::chrono::steady_clock::now() - suiteStart)
                                .count();
-    std::cout << "\n" << passed << " passed, " << failed << " failed in " << std::fixed
+    std::cout << "\n" << passed << " passed, " << skipped << " skipped, "
+              << failed << " failed in " << std::fixed
               << std::setprecision(1) << totalMs << " ms\n";
     return failed == 0 ? 0 : 1;
 }
