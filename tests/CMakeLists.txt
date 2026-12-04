@@ -52,6 +52,7 @@ if(TARGET bgmedia_miniaudio)
         test_flac_window_experiment.cpp
         test_bounded_wav_handoff_null.cpp
         test_miniaudio_stop.cpp
+        test_mp3_window_experiment.cpp
     )
     target_include_directories(bgmedia_tests PRIVATE
         ${CMAKE_SOURCE_DIR}/third_party/miniaudio)
