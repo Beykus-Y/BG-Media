@@ -42,3 +42,76 @@ decode and publication of immutable pinned windows must remain separate from
 render, with bounded ownership including retired windows and explicit fallback
 when required analysis or range is missing. No changes to planner scoring,
 phase alignment, DSP, loudness, or #86 navigation are justified by this audit.
+
+## Reproducing the host baseline
+
+Build Release with miniaudio, tools and tests enabled, desktop disabled:
+
+```sh
+cmake -S . -B build/p0 -DCMAKE_BUILD_TYPE=Release -DBGMEDIA_BUILD_DESKTOP=OFF
+cmake --build build/p0 --parallel
+ctest --test-dir build/p0 --output-on-failure
+build/p0/bin/bgmedia_fixturegen /tmp/mix87-fixtures
+build/p0/bin/bgmedia_mix_session_baseline /tmp/mix87-fixtures/beat_120.wav /tmp/mix87-fixtures/beat_123.wav /tmp/mix87-cache
+build/p0/bin/bgmedia_mix_qa --a /tmp/mix87-fixtures/beat_120.wav --b /tmp/mix87-fixtures/beat_123.wav --no-cache
+```
+
+Use a new empty cache directory for each cold run, then repeat with that
+directory for warm. The session tool uses the actual desktop loader and
+session defaults, with explicit 128/272/400 MiB admission budgets (not the
+desktop application's unlimited session default), 48 kHz and 512-frame
+offline callbacks. It polls every 1 ms during preparation, captures first
+loaded deck and both loaded decks with a valid preview, then disables auto
+queue to exercise a 10 s seek and immediate manual next. It does not run an
+audio device or wait on network data. The existing mix QA tool independently
+runs the planned transition with its own default plan request; plans need
+not match the session preview because the requests differ.
+
+### Initial measurements
+
+Linux x86_64, AMD EPYC 9V74, 3 visible CPUs, GCC 14.2, Release.
+Original synthetic 24 s fixtures generated from the reference tree:
+`beat_120.wav` SHA256 `79d171a884f7573abe05659d21baed64bbd2321b112f6a22e52a76d801fbaa6d`,
+`beat_123.wav` SHA256 `b1aaf85b3dc3a566559e0d66c0cbec258f37a0dd68b2b4be6b7c9b232bcc90ed`.
+All production libraries were built from the unchanged base. The new
+measurement executable was linked against those libraries. These initial
+measurements ran concurrently with host builds; timing is noisy, not an
+isolated throughput benchmark.
+
+| Run | First deck (ms) | Both + plan (ms) | N+1 after first (ms) |
+| --- | ---: | ---: | ---: |
+| Cold 1 | 1215.13 | 2523.82 | 1308.69 |
+| Cold 2 | 1100.95 | 2050.81 | 949.859 |
+| Cold 3 | 1861.91 | 3178.15 | 1316.23 |
+| Warm 1 | 626.759 | 1313.23 | 686.467 |
+| Warm 2 | 429.014 | 997.843 | 568.829 |
+| Warm 3 | 560.887 | 1088.41 | 527.521 |
+
+N+1 median: cold 1308.69 ms, warm 568.829 ms. Three observations are not
+enough for a stable P95 estimate. Cold refers to analysis/feature cache,
+not OS disk page cache. All six runs exited 0 and reported the same preview:
+Phrase-aware, A 15.9482–24 s, B 0.448467–8.30452 s, fade 7.85606 s,
+pre-roll 7.90121 s, measured beat phase P95 7.75428 ms (14 pairs).
+After 16 blocks, seek to 10 s yielded 10.1707 s; manual next selected ID 2,
+playing at 0.309333 s after 30 blocks, idle transition phase. All six had
+9,216,000 bytes peak sampled prepared PCM, zero sampled retired PCM, and
+zero nonfinite samples. These sampled capacities exclude transient PCM and
+are not a total peak. Maximum process RSS across six child processes was
+22,156 KiB (Linux Python resource.RUSAGE_CHILDREN high-water mark).
+One offline render call exceeded the 10.667 ms block duration (44.0708 ms)
+while builds were running; other runs had zero exceedances. This is not
+a device underrun counter.
+
+Independent mix QA, same input pair, cache disabled: A prepared in 1137 ms,
+B in 1190 ms; Phrase-aware 8.00 s fade, A 14.449–22.648 s, B starts 0.448 s,
+5.93 s pre-roll, 2.5% ramp, phase P95 6.3 ms (14 pairs). Rendered 13.93 s
+in 0.134 s wall, completed one transition, peak 0.840, zero clipped/nonfinite
+samples, longest zero run 247.7 ms (not an underrun measurement), peak process
+RSS 27,272 KiB; exit 0.
+
+Not established here: total peak PCM across transient allocations, actual
+device underruns or time to first audible output, Android ABI/device behavior,
+real licensed music and listening tests, growing-source cancellation/EOF,
+or old/new streaming comparison. No streaming algorithm or production
+behavior changed. These are open gates for subsequent work, not acceptance
+claims for #87.
