@@ -35,3 +35,26 @@ positional `ByteSource`; the full decoder does not use that counter. `api_us`
 is local call time, not source-arrival latency. The sequence does not measure
 first sound, deck/transition readiness, product benefit, Android behavior, RSS,
 or total retained PCM.
+
+A second deterministic far-seek staged check uses the same P6c fixture and
+window size at frame 88,200 (byte 352,844), so the requested 4,096-frame window
+ends at frame 92,296 and byte 369,228, still well inside the 176,400 declared
+frames. It first publishes only the 44-byte header and opens the decoder, then
+performs a positional read at the far offset while no bytes at that offset are
+available; this must return `WouldBlock` with zero frames and leave the whole
+sentinel window untouched. Publishing through one frame short of the far window
+end must return `WouldBlock` with 4,095 complete frames, match the `WavDecoder`
+oracle slice at the same offset bitwise, and leave only the final frame
+untouched. Publishing through exactly the far window end, while the source is
+still non-final, must return `Ok` with 4,096 frames and match the oracle slice
+bitwise. Only after publishing the final full extent does the full miniaudio
+decoder run; its slice at the same offset is compared bitwise with the far
+window. Each stage reports its absolute available byte count separately from
+the bytes actually returned by the bounded positional `ByteSource` reads. The
+new lines are prefixed `far_seek_staged` and use a separate `far_seek_section`
+column header. This synthetic check exercises canonical 44-byte PCM16 stereo
+WAV input only, with frame-indexed reads wholly inside the declared PCM range;
+it does not test negative or overflowing offsets, sparse reads, resampling,
+wall-clock network latency, playback, first sound, deck/transition readiness,
+production paths, or Android behavior. It does not change the first-window
+staged metrics.

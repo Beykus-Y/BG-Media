@@ -29,6 +29,13 @@ constexpr std::size_t kWindowSamples = kFrames * kChannels;
 constexpr std::uint64_t kHeaderBytes = 44;
 constexpr std::uint64_t kBytesPerFrame = kChannels * sizeof(std::int16_t);
 constexpr std::uint64_t kPrefixBytes = 44 + kFrames * kChannels * 2;
+constexpr std::uint64_t kFarStartFrame = 88200;
+constexpr std::uint64_t kFarStartByte =
+    kHeaderBytes + kFarStartFrame * kBytesPerFrame;
+constexpr std::uint64_t kFarWindowEndByte =
+    kFarStartByte + kFrames * kBytesPerFrame;
+constexpr std::size_t kFarStartSample =
+    static_cast<std::size_t>(kFarStartFrame) * kChannels;
 constexpr float kUnwrittenSample = -123.0f;
 
 struct CountingSource final : ByteSource {
@@ -132,6 +139,26 @@ Measurement finalizedFullWindow(const std::filesystem::path& path,
             result.audio.samples.capacity() * sizeof(float), 0};
 }
 
+Measurement finalizedFarWindow(const std::filesystem::path& path,
+                               const AudioData& oracle,
+                               std::span<const float> farWindow) {
+    const MiniaudioDecoder decoder;
+    const auto start = Clock::now();
+    const auto result = decoder.decode(path);
+    const auto stop = Clock::now();
+    if (!result.ok || result.audio.sampleRate != oracle.sampleRate ||
+        result.audio.channels != oracle.channels ||
+        result.audio.samples != oracle.samples ||
+        result.audio.samples.size() < kFarStartSample + farWindow.size() ||
+        !exactPcm(farWindow,
+                  std::span<const float>(result.audio.samples)
+                      .subspan(kFarStartSample, farWindow.size()))) {
+        throw std::runtime_error("final full decode differs bitwise from the far-seek window");
+    }
+    return {elapsedUs(start, stop), result.audio.samples.size() * sizeof(float),
+            result.audio.samples.capacity() * sizeof(float), 0};
+}
+
 void stagedAvailability(const std::filesystem::path& path, std::uint64_t fileBytes,
                         const AudioData& oracle) {
     CountingSource source(path);
@@ -215,6 +242,112 @@ void stagedAvailability(const std::filesystem::path& path, std::uint64_t fileByt
                  " ready_requires_status_ok_and_exact_4096_frames\n";
 }
 
+void farSeekStagedAvailability(const std::filesystem::path& path,
+                               std::uint64_t fileBytes,
+                               const AudioData& oracle) {
+    if (oracle.frameCount() < kFarStartFrame + kFrames)
+        throw std::runtime_error("oracle lacks the far-seek window");
+    const auto expected = std::span<const float>(oracle.samples)
+        .subspan(kFarStartSample, kWindowSamples);
+
+    CountingSource source(path);
+    PrefixWavDecoder decoder(source);
+    std::vector<float> window(kWindowSamples, kUnwrittenSample);
+
+    const auto beforeHeader = source.count;
+    if (!source.source.publish({kHeaderBytes, fileBytes, false}))
+        throw std::runtime_error("cannot publish far-seek header-only stage");
+    auto started = Clock::now();
+    const auto opened = decoder.open();
+    auto stopped = Clock::now();
+    const auto headerBytes = source.count - beforeHeader;
+    if (opened != ReadStatus::Ok || headerBytes != kHeaderBytes ||
+        !decoder.info() || decoder.info()->frames != oracle.frameCount()) {
+        throw std::runtime_error("far-seek header-only stage did not open the WAV");
+    }
+    std::cout << "far_seek_staged,header_44_nonfinal," << kHeaderBytes
+              << ",false," << statusName(opened)
+              << ",not_attempted,0,false," << headerBytes << ','
+              << elapsedUs(started, stopped) << '\n';
+
+    const auto beforeEmpty = source.count;
+    std::fill(window.begin(), window.end(), kUnwrittenSample);
+    started = Clock::now();
+    const auto empty = decoder.readFrames(kFarStartFrame, window);
+    stopped = Clock::now();
+    const auto emptyBytes = source.count - beforeEmpty;
+    const bool emptyUntouched = std::all_of(
+        window.begin(), window.end(),
+        [](float sample) { return sample == kUnwrittenSample; });
+    if (empty.status != ReadStatus::WouldBlock || empty.frames != 0 ||
+        emptyBytes != 0 || !emptyUntouched) {
+        throw std::runtime_error("far seek returned data before the requested window");
+    }
+    std::cout << "far_seek_staged,seek_before_window_nonfinal," << kHeaderBytes
+              << ",false,already_open," << statusName(empty.status) << ','
+              << empty.frames << ",false," << emptyBytes << ','
+              << elapsedUs(started, stopped) << '\n';
+
+    const auto beforePartial = source.count;
+    const auto availablePartial = kFarWindowEndByte - kBytesPerFrame;
+    if (!source.source.publish({availablePartial, fileBytes, false}))
+        throw std::runtime_error("cannot publish the one-frame-short far window");
+    std::fill(window.begin(), window.end(), kUnwrittenSample);
+    started = Clock::now();
+    const auto partial = decoder.readFrames(kFarStartFrame, window);
+    stopped = Clock::now();
+    const auto partialBytes = source.count - beforePartial;
+    const auto partialSamples = (kFrames - 1) * kChannels;
+    const bool partialTailUntouched = std::all_of(
+        window.begin() + static_cast<std::ptrdiff_t>(partialSamples),
+        window.end(), [](float sample) { return sample == kUnwrittenSample; });
+    if (partial.status != ReadStatus::WouldBlock ||
+        partial.frames != kFrames - 1 ||
+        !exactPcm(std::span<const float>(window).first(partialSamples),
+                  expected.first(partialSamples)) ||
+        partialBytes != (kFrames - 1) * kBytesPerFrame ||
+        !partialTailUntouched) {
+        throw std::runtime_error("one-frame-short far window was incorrectly accepted");
+    }
+    std::cout << "far_seek_staged,pcm_4095_nonfinal," << availablePartial
+              << ",false,already_open," << statusName(partial.status) << ','
+              << partial.frames << ",false," << partialBytes << ','
+              << elapsedUs(started, stopped) << '\n';
+
+    const auto beforeComplete = source.count;
+    const auto availableComplete = kFarWindowEndByte;
+    if (!source.source.publish({availableComplete, fileBytes, false}) ||
+        availableComplete >= fileBytes)
+        throw std::runtime_error("cannot publish the non-final far window end");
+    std::fill(window.begin(), window.end(), kUnwrittenSample);
+    started = Clock::now();
+    const auto complete = decoder.readFrames(kFarStartFrame, window);
+    stopped = Clock::now();
+    const auto completeBytes = source.count - beforeComplete;
+    const bool completeReady = complete.status == ReadStatus::Ok &&
+                               complete.frames == kFrames;
+    if (!completeReady ||
+        !exactPcm(window, expected) ||
+        completeBytes != kFrames * kBytesPerFrame) {
+        throw std::runtime_error("non-final far window failed exact PCM validation");
+    }
+    std::cout << "far_seek_staged,pcm_4096_nonfinal," << availableComplete
+              << ",false,already_open," << statusName(complete.status) << ','
+              << complete.frames << ',' << (completeReady ? "true" : "false")
+              << ',' << completeBytes << ',' << elapsedUs(started, stopped) << '\n';
+
+    if (!source.source.publish({fileBytes, fileBytes, true}))
+        throw std::runtime_error("cannot finalize the far-seek source");
+    const auto finalFull = finalizedFarWindow(path, oracle, window);
+    std::cout << "far_seek_staged,full_final," << fileBytes
+              << ",true,finalized,Ok," << kFrames << ",true,not_counted,"
+              << finalFull.us << '\n';
+    std::cout << "far_seek_staged_pcm_oracle=bitwise window_vs_oracle=exact"
+                 " window_vs_full=exact full_decoder_source_bytes=not_measured"
+                 " api_us=local_call_time_not_arrival_latency"
+                 " ready_requires_status_ok_and_exact_4096_frames\n";
+}
+
 void summarize(const char* label, std::array<double, kPairs> samples) {
     std::sort(samples.begin(), samples.end());
     constexpr std::size_t p95Rank = (95 * kPairs + 99) / 100;
@@ -281,6 +414,13 @@ int main(int argc, char** argv) {
                   << "section,stage,available_bytes,final,open_status,read_status,frames,"
                      "window_ready,returned_source_bytes,api_us\n";
         stagedAvailability(path, fileBytes, reference.audio);
+        std::cout << "far_seek_staged_availability,start_frame=" << kFarStartFrame
+                  << ",window_frames=" << kFrames
+                  << ",channels=" << kChannels
+                  << ",nonfinal_sequence=header_44,seek_before_window,pcm_4095,pcm_4096\n"
+                  << "far_seek_section,stage,available_bytes,final,open_status,read_status,"
+                     "frames,window_ready,returned_source_bytes,api_us\n";
+        farSeekStagedAvailability(path, fileBytes, reference.audio);
     } catch (const std::exception& e) {
         std::cerr << "WAV baseline failed: " << e.what() << '\n';
         return 1;
