@@ -1,6 +1,6 @@
 # P7d: FLAC missing-range retry gate
 
-This test-only experiment evaluates one caller-side policy on the existing deterministic fixture. It does not change decoder code, miniaudio/VFS integration, playback, CMake, or Android. The local experiment is based on P7c PR #103 at `c9a6b9a9ccadfd0458cf450c72daf7843d3acb11`; it is intentionally not published separately while that test file is unmerged.
+This test-only experiment evaluates one caller-side policy on the existing deterministic fixture. It does not change decoder code, miniaudio/VFS integration, playback, CMake, or Android. P7c PR #103 is already part of `dev`; this slice extends its test-side fixture harness only.
 
 ## Policy and comparison
 
@@ -23,7 +23,7 @@ Repeated no-growth notifications do not cause retries. The focused policy test a
 
 This policy reduced redundant retries in the tested delivery schedule, but did not make the decoder produce PCM earlier than the same 95% input watermark. The maximum observed gap can be driven by any miniaudio callback read, including a read whose relationship to the requested PCM window the decoder does not expose. The experiment therefore does not prove that this byte watermark is a general readiness boundary. The callback status is also a test-side side channel; the current miniaudio FLAC API does not return it as a resumable decoder result. Keep native FLAC off by default for growing sources until the decoder adapter can report a semantically reliable required range and the same policy is validated across seek targets and FLAC profiles.
 
-Reproduce on the local P7d commit, which is based on the unmerged PR #103 head:
+Reproduce on a clean `dev` checkout plus the P7d commit:
 
 ```sh
 cmake -S . -B /tmp/bgmedia-p7d-build -DBGMEDIA_BUILD_TESTS=ON -DBGMEDIA_BUILD_DESKTOP=OFF -DBGMEDIA_FETCH_SDL3=OFF -DBGMEDIA_FETCH_VOX_DEPS=OFF
