@@ -1421,13 +1421,15 @@ TEST_CASE("mix.session_repeated_append_after_eof_reclaims_pcm") {
         CHECK(now.queue.size() <= 2);
     };
     const auto waitForPlay = [&](std::uint64_t id,
-                                 const std::weak_ptr<const PcmTrack>* outgoing) {
+                                 const std::weak_ptr<const PcmTrack>* outgoing,
+                                 std::uint64_t outgoingId = 0) {
         bool observedRetirement = false;
         const auto deadline = std::chrono::steady_clock::now() + 5s;
         do {
             session.update();
             observeBudget();
-            if (outgoing && engine.retiredPcmBytes() != 0) {
+            const auto retiredBeforeRender = outgoing ? engine.retiredPcmBytes() : 0;
+            if (retiredBeforeRender != 0) {
                 observedRetirement = true;
                 CHECK(!outgoing->expired());
                 // Control-side reclaim alone must not release PCM before render.
@@ -1439,6 +1441,21 @@ TEST_CASE("mix.session_repeated_append_after_eof_reclaims_pcm") {
             const auto snap = engine.snapshot();
             const auto& master = snap.decks[snap.master == DeckId::A ? 0 : 1];
             if (master.trackId == id && master.playing) {
+                if (outgoing && !observedRetirement) {
+                    std::cerr << "EOF append: from=" << outgoingId << " to=" << id
+                              << " master=" << (snap.master == DeckId::A ? 'A' : 'B')
+                              << " retired_pre=" << retiredBeforeRender
+                              << " retired_post=" << engine.retiredPcmBytes()
+                              << " outgoing_alive=" << !outgoing->expired();
+                    for (int deck = 0; deck < 2; ++deck) {
+                        const auto& state = snap.decks[deck];
+                        std::cerr << ' ' << (deck == 0 ? 'A' : 'B')
+                                  << "={id=" << state.trackId << ",loaded=" << state.loaded
+                                  << ",ended=" << state.ended << ",playing=" << state.playing
+                                  << '}';
+                    }
+                    std::cerr << '\n';
+                }
                 CHECK(!outgoing || observedRetirement);
                 return true;
             }
@@ -1487,7 +1504,7 @@ TEST_CASE("mix.session_repeated_append_after_eof_reclaims_pcm") {
 
         const auto next = session.addTrack("eof-" + std::to_string(i + 1) + ".wav");
         REQUIRE(next != 0 && next != current);
-        REQUIRE(waitForPlay(next, &outgoing));
+        REQUIRE(waitForPlay(next, &outgoing, current));
         pump.once(); // reclaim and prune only after the acknowledging render
         CHECK(engine.retiredPcmBytes() == 0);
         REQUIRE(outgoing.expired());
