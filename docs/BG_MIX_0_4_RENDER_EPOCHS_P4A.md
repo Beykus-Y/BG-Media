@@ -11,8 +11,8 @@ implementation; it uses explicit entry/exit acknowledgement.
 
 RenderWindowEpochs has a fixed number of slots, one serialized control
 publisher and one serialized simulated render consumer. No concurrent
-publishers, nested render callbacks or reentrant calls. Both threads
-must outlive the object and join before teardown. The consumer keeps
+publishers, nested render callbacks or reentrant calls. The handoff must
+outlive both participants; join render before teardown. The consumer keeps
 only a borrowed const pointer within one beginEpoch/endEpoch pair.
 The owner is a P2 immutable PcmWindow, and remains charged to P2's
 per-cache budget while a slot owns it.
