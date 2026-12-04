@@ -760,3 +760,83 @@ TEST_CASE(audio.flac_known_length_truncation_cancel_and_declared_eof) {
                     oracle.audio.samples.begin() + static_cast<std::ptrdiff_t>(
                         (target + requestedFrames) * oracle.audio.channels))) << '\n';
 }
+
+TEST_CASE(audio.flac_nonfinal_seek_cancellation_then_exact_new_epoch) {
+    using namespace bgmedia;
+    const auto fixture = std::filesystem::path(BGMEDIA_TEST_FIXTURE_DIR) /
+                         "flac_window_synthetic.flac";
+    const auto bytes = readFile(fixture);
+    const auto oracle = MiniaudioDecoder{}.decode(fixture);
+    REQUIRE(oracle.ok);
+
+    constexpr std::uint64_t startA = 57;
+    constexpr std::uint64_t framesA = 128;
+    constexpr std::uint64_t startB = 33075;
+    constexpr std::uint64_t framesB = 1024;
+    REQUIRE(startA + framesA < startB);
+    REQUIRE(startB + framesB < oracle.audio.frameCount());
+    // Reuse two publication points from the same-fixture retry-gate experiment:
+    // B cannot be read at the half-file mark and is exact at 95%, before EOF.
+    const std::uint64_t initial = bytes.size() / 2;
+    const std::uint64_t grown = bytes.size() * 19 / 20;
+    REQUIRE(firstAudioFrameOffset(bytes) < initial);
+    REQUIRE(initial < grown && grown < bytes.size());
+
+    GrowingFlacBytes source(bytes);
+    MissingRangeRetryGate gate;
+    source.publish(initial, false, bytes.size());
+
+    const auto assertExact = [&](const RangeResult& result, std::uint64_t start,
+                                 std::uint64_t frames) {
+        REQUIRE(result.opened && result.seekSucceeded);
+        REQUIRE(result.framesRead == frames);
+        REQUIRE(result.samples.size() == frames * oracle.audio.channels);
+        CHECK(std::equal(result.samples.begin(), result.samples.end(),
+                         oracle.audio.samples.begin() + static_cast<std::ptrdiff_t>(
+                             start * oracle.audio.channels)));
+    };
+
+    constexpr std::uint64_t epochA = 1;
+    constexpr std::uint64_t cancelledEpochB = 2;
+    constexpr std::uint64_t resumedEpochB = 3;
+    REQUIRE(gate.shouldAttempt(initial, false, epochA));
+    const auto a = readWindow(source, startA, framesA);
+    assertExact(a, startA, framesA);
+    gate.noteAttempt(initial, false, epochA, a.callbackStatus, 0);
+    CHECK(!gate.shouldAttempt(initial, false, epochA));
+
+    // The seek is independent of growth: B gets one attempt at the same extent.
+    REQUIRE(gate.shouldAttempt(initial, false, cancelledEpochB));
+    const auto checkpoint = source.checkpoint();
+    const auto blockedB = readWindow(source, startB, framesB);
+    const auto stats = source.statsSince(checkpoint);
+    REQUIRE(blockedB.opened);
+    REQUIRE(blockedB.callbackStatus == ReadStatus::WouldBlock);
+    REQUIRE(blockedB.framesRead < framesB);
+    REQUIRE(stats.missingReads > 0 && stats.maximumMissingEnd > initial);
+    gate.noteAttempt(initial, false, cancelledEpochB, blockedB.callbackStatus,
+                     stats.maximumMissingEnd);
+    CHECK(!gate.shouldAttempt(initial, false, cancelledEpochB));
+
+    // Cancellation must survive a subsequent publication on this same source.
+    // The existing test-only gate suppresses another open until explicitly resumed.
+    const auto cancelledB = readWindow(source, startB, framesB, true);
+    REQUIRE(cancelledB.opened);
+    REQUIRE(cancelledB.callbackStatus == ReadStatus::Cancelled);
+    CHECK(cancelledB.framesRead < framesB);
+    gate.noteAttempt(initial, false, cancelledEpochB, cancelledB.callbackStatus, 0);
+    const auto readsBeforeGrowth = source.readCalls();
+    source.publish(grown, false, bytes.size());
+    CHECK(!gate.shouldAttempt(grown, false, cancelledEpochB));
+    CHECK(!gate.shouldAttempt(grown, false, resumedEpochB));
+    CHECK(source.readCalls() == readsBeforeGrowth);
+    REQUIRE(!source.extent().final);
+
+    source.clearCancellation();
+    gate.resumeAfterCancellation();
+    REQUIRE(gate.shouldAttempt(grown, false, resumedEpochB));
+    // Fresh decoder, not a resumption of the cancelled epoch's parser state.
+    const auto b = readWindow(source, startB, framesB);
+    assertExact(b, startB, framesB);
+    CHECK(!source.extent().final);
+}
