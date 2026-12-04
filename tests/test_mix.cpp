@@ -17,6 +17,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -1060,6 +1061,72 @@ TEST_CASE("mix.session_remove_preparing_track_cancels_without_poisoning_next") {
     session.addTrack("replacement.wav");
     REQUIRE(pump.waitForDecks(1));
     CHECK(cancelled.load());
+}
+
+TEST_CASE("mix.session_discards_successful_pcm_returned_after_track_removal") {
+    using namespace std::chrono_literals;
+    MixEngine engine(kRate);
+    std::mutex gateMutex;
+    std::condition_variable gateCv;
+    bool stalePrepareEntered = false;
+    bool releaseStalePrepare = false;
+    std::weak_ptr<const PcmTrack> stalePcm;
+    std::atomic<bool> replacementPrepared{false};
+    const auto prepare = makeTestPrepare();
+    MixSession session(engine, [&](const std::filesystem::path& path,
+                                   PreparedMixTrack& out, std::string& error,
+                                   std::function<void(float, std::string_view)> progress) {
+        if (path.filename() == "late-success.wav") {
+            {
+                std::unique_lock lock(gateMutex);
+                stalePrepareEntered = true;
+                gateCv.notify_all();
+                gateCv.wait(lock, [&] { return releaseStalePrepare; });
+            }
+            // Model a decoder that cannot observe cancellation while blocked
+            // and returns a complete PCM result after its queue item is gone.
+            auto pcm = dcTrack(1.0, 0.31f);
+            stalePcm = pcm;
+            out.audio = std::move(pcm);
+            out.analysis = std::make_shared<AnalysisResult>(
+                analysisFor(123.0, 1.0));
+            return true;
+        }
+        replacementPrepared.store(true, std::memory_order_release);
+        return prepare(path, out, error, std::move(progress));
+    });
+    SessionPump pump{engine, session};
+    const auto removedId = session.addTrack("late-success.wav");
+    bool entered = false;
+    for (int i = 0; i < 500 && !entered; ++i) {
+        pump.once(); // update() schedules the worker; render preserves host order
+        std::unique_lock lock(gateMutex);
+        entered = gateCv.wait_for(lock, 2ms, [&] { return stalePrepareEntered; });
+    }
+    REQUIRE(entered);
+    CHECK(session.removeTrack(removedId));
+    const auto replacementId = session.addTrack("replacement.wav");
+    REQUIRE(replacementId != 0);
+    {
+        std::lock_guard lock(gateMutex);
+        releaseStalePrepare = true;
+    }
+    gateCv.notify_all();
+
+    REQUIRE(pump.waitForDecks(1));
+    const auto snapshot = session.snapshot();
+    CHECK(replacementPrepared.load(std::memory_order_acquire));
+    CHECK(stalePcm.expired());
+    REQUIRE(snapshot.queue.size() == 1);
+    CHECK(snapshot.queue[0].id == replacementId);
+    CHECK(snapshot.queue[0].state == bgmedia::mix::QueueState::Playing ||
+          snapshot.queue[0].state == bgmedia::mix::QueueState::Ready);
+    CHECK(snapshot.preparingCount == 0);
+    CHECK(snapshot.preparedCount == 1);
+    CHECK(snapshot.preparedPcmBytes > 0);
+    for (const auto& deck : snapshot.engine.decks) {
+        if (deck.loaded) CHECK(deck.trackId != removedId);
+    }
 }
 
 TEST_CASE("mix.session_preparation_exception_does_not_kill_worker") {
