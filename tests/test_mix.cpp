@@ -17,6 +17,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -1062,6 +1063,89 @@ TEST_CASE("mix.session_remove_preparing_track_cancels_without_poisoning_next") {
     CHECK(cancelled.load());
 }
 
+TEST_CASE("mix.session_discards_successful_pcm_returned_after_track_removal") {
+    using namespace std::chrono_literals;
+    MixEngine engine(kRate);
+    std::mutex gateMutex;
+    std::condition_variable gateCv;
+    bool stalePrepareEntered = false;
+    bool releaseStalePrepare = false;
+    std::weak_ptr<const PcmTrack> stalePcm;
+    std::atomic<bool> replacementPrepared{false};
+    const auto prepare = makeTestPrepare();
+    MixSession session(engine, [&](const std::filesystem::path& path,
+                                   PreparedMixTrack& out, std::string& error,
+                                   std::function<void(float, std::string_view)> progress) {
+        if (path.filename() == "late-success.wav") {
+            {
+                std::unique_lock lock(gateMutex);
+                stalePrepareEntered = true;
+                gateCv.notify_all();
+                gateCv.wait(lock, [&] { return releaseStalePrepare; });
+            }
+            // Model a decoder that cannot observe cancellation while blocked
+            // and returns a complete PCM result after its queue item is gone.
+            auto pcm = dcTrack(1.0, 0.31f);
+            {
+                std::lock_guard lock(gateMutex);
+                stalePcm = pcm;
+            }
+            out.audio = std::move(pcm);
+            out.analysis = std::make_shared<AnalysisResult>(
+                analysisFor(123.0, 1.0));
+            return true;
+        }
+        replacementPrepared.store(true, std::memory_order_release);
+        return prepare(path, out, error, std::move(progress));
+    });
+    // Release the callback on every exit, including a failed REQUIRE,
+    // before MixSession's destructor waits for the preparation worker.
+    struct ReleasePrepareOnExit {
+        std::mutex& mutex;
+        std::condition_variable& cv;
+        bool& released;
+        void release() {
+            {
+                std::lock_guard lock(mutex);
+                released = true;
+            }
+            cv.notify_all();
+        }
+        ~ReleasePrepareOnExit() { release(); }
+    } releasePrepareOnExit{gateMutex, gateCv, releaseStalePrepare};
+    SessionPump pump{engine, session};
+    const auto removedId = session.addTrack("late-success.wav");
+    bool entered = false;
+    for (int i = 0; i < 500 && !entered; ++i) {
+        pump.once(); // update() schedules the worker; render preserves host order
+        std::unique_lock lock(gateMutex);
+        entered = gateCv.wait_for(lock, 2ms, [&] { return stalePrepareEntered; });
+    }
+    REQUIRE(entered);
+    CHECK(session.removeTrack(removedId));
+    const auto replacementId = session.addTrack("replacement.wav");
+    REQUIRE(replacementId != 0);
+    releasePrepareOnExit.release();
+
+    REQUIRE(pump.waitForDecks(1));
+    const auto snapshot = session.snapshot();
+    CHECK(replacementPrepared.load(std::memory_order_acquire));
+    {
+        std::lock_guard lock(gateMutex);
+        CHECK(stalePcm.expired());
+    }
+    REQUIRE(snapshot.queue.size() == 1);
+    CHECK(snapshot.queue[0].id == replacementId);
+    CHECK(snapshot.queue[0].state == bgmedia::mix::QueueState::Playing ||
+          snapshot.queue[0].state == bgmedia::mix::QueueState::Ready);
+    CHECK(snapshot.preparingCount == 0);
+    CHECK(snapshot.preparedCount == 1);
+    CHECK(snapshot.preparedPcmBytes > 0);
+    for (const auto& deck : snapshot.engine.decks) {
+        if (deck.loaded) CHECK(deck.trackId != removedId);
+    }
+}
+
 TEST_CASE("mix.session_preparation_exception_does_not_kill_worker") {
     MixEngine engine(kRate);
     const auto prepare = makeTestPrepare();
@@ -1343,6 +1427,66 @@ TEST_CASE("mix.session_manual_select_pending_does_not_interrupt_active_transitio
     CHECK(prepared.master == DeckId::B);
     CHECK(prepared.decks[1].trackId == b && prepared.decks[1].playing);
     CHECK(prepared.decks[0].trackId == pending && !prepared.decks[0].playing);
+}
+
+TEST_CASE("mix.session_manual_select_ready_cancels_running_transition_and_deferred_next") {
+    MixEngine engine(kRate);
+    MixSession session(engine, makeTestPrepare());
+    SessionPump pump{engine, session};
+    const auto a = session.addTrack("alpha.wav");
+    const auto b = session.addTrack("beta.wav");
+    REQUIRE(a != 0 && b != 0);
+    REQUIRE(pump.waitForDecks(2));
+    session.setAutoQueue(false);
+    session.play();
+    pump.forSeconds(0.05);
+
+    const auto initial = engine.snapshot();
+    REQUIRE(initial.master == DeckId::A);
+    REQUIRE(initial.decks[0].trackId == a && initial.decks[0].playing);
+    REQUIRE(initial.decks[1].trackId == b);
+    const auto completedBefore = initial.completedTransitions;
+    REQUIRE(engine.startTransition(crossfadePlan(engine, 0.75, 1.5)));
+    pump.forSeconds(0.05);
+    const auto running = engine.snapshot();
+    REQUIRE(running.phase == TransitionPhase::Running && running.master == DeckId::A);
+    REQUIRE(running.decks[1].playing && running.decks[1].positionSeconds >= 1.5);
+
+    // Musical Next is deferred while a transition is already running. A
+    // subsequent instant selection must clear it, not replay it after settling.
+    session.next();
+    REQUIRE(session.manualSelect(b) == MixSession::ManualSelectResult::Accepted);
+
+    bool selected = false;
+    for (int block = 0; block < 16; ++block) {
+        pump.once();
+        const auto snap = engine.snapshot();
+        CHECK(snap.phase == TransitionPhase::Idle);
+        CHECK(snap.completedTransitions == completedBefore);
+        if (snap.master != DeckId::B || !snap.decks[1].playing) continue;
+        REQUIRE(snap.decks[1].trackId == b);
+        CHECK(!snap.paused);
+        CHECK(snap.decks[1].positionSeconds >= 0.0);
+        CHECK(snap.decks[1].positionSeconds < 0.025);
+        CHECK_NEAR(snap.decks[1].rate, 1.0, 1e-9);
+        CHECK(!snap.decks[0].playing);
+        CHECK_NEAR(snap.decks[0].gain, 0.0, 1e-9);
+        selected = true;
+        break;
+    }
+    REQUIRE(selected);
+
+    const auto resumed = engine.snapshot().decks[1].positionSeconds;
+    for (int block = 0; block < 12; ++block) {
+        pump.once();
+        const auto snap = engine.snapshot();
+        CHECK(snap.phase == TransitionPhase::Idle);
+        CHECK(!engine.hasPendingTransition());
+        CHECK(snap.completedTransitions == completedBefore);
+        CHECK(snap.master == DeckId::B && snap.decks[1].trackId == b);
+        CHECK(snap.decks[1].playing && !snap.decks[0].playing);
+    }
+    CHECK(engine.snapshot().decks[1].positionSeconds > resumed);
 }
 
 TEST_CASE("mix.session_manual_select_keeps_paused_intent") {
