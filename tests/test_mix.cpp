@@ -1345,6 +1345,66 @@ TEST_CASE("mix.session_manual_select_pending_does_not_interrupt_active_transitio
     CHECK(prepared.decks[0].trackId == pending && !prepared.decks[0].playing);
 }
 
+TEST_CASE("mix.session_manual_select_ready_cancels_running_transition_and_deferred_next") {
+    MixEngine engine(kRate);
+    MixSession session(engine, makeTestPrepare());
+    SessionPump pump{engine, session};
+    const auto a = session.addTrack("alpha.wav");
+    const auto b = session.addTrack("beta.wav");
+    REQUIRE(a != 0 && b != 0);
+    REQUIRE(pump.waitForDecks(2));
+    session.setAutoQueue(false);
+    session.play();
+    pump.forSeconds(0.05);
+
+    const auto initial = engine.snapshot();
+    REQUIRE(initial.master == DeckId::A);
+    REQUIRE(initial.decks[0].trackId == a && initial.decks[0].playing);
+    REQUIRE(initial.decks[1].trackId == b);
+    const auto completedBefore = initial.completedTransitions;
+    REQUIRE(engine.startTransition(crossfadePlan(engine, 0.75, 1.5)));
+    pump.forSeconds(0.05);
+    const auto running = engine.snapshot();
+    REQUIRE(running.phase == TransitionPhase::Running && running.master == DeckId::A);
+    REQUIRE(running.decks[1].playing && running.decks[1].positionSeconds >= 1.5);
+
+    // Musical Next is deferred while a transition is already running. A
+    // subsequent instant selection must clear it, not replay it after settling.
+    session.next();
+    REQUIRE(session.manualSelect(b) == MixSession::ManualSelectResult::Accepted);
+
+    bool selected = false;
+    for (int block = 0; block < 16; ++block) {
+        pump.once();
+        const auto snap = engine.snapshot();
+        CHECK(snap.phase == TransitionPhase::Idle);
+        CHECK(snap.completedTransitions == completedBefore);
+        if (snap.master != DeckId::B || !snap.decks[1].playing) continue;
+        REQUIRE(snap.decks[1].trackId == b);
+        CHECK(!snap.paused);
+        CHECK(snap.decks[1].positionSeconds >= 0.0);
+        CHECK(snap.decks[1].positionSeconds < 0.025);
+        CHECK_NEAR(snap.decks[1].rate, 1.0, 1e-9);
+        CHECK(!snap.decks[0].playing);
+        CHECK_NEAR(snap.decks[0].gain, 0.0, 1e-9);
+        selected = true;
+        break;
+    }
+    REQUIRE(selected);
+
+    const auto resumed = engine.snapshot().decks[1].positionSeconds;
+    for (int block = 0; block < 12; ++block) {
+        pump.once();
+        const auto snap = engine.snapshot();
+        CHECK(snap.phase == TransitionPhase::Idle);
+        CHECK(!engine.hasPendingTransition());
+        CHECK(snap.completedTransitions == completedBefore);
+        CHECK(snap.master == DeckId::B && snap.decks[1].trackId == b);
+        CHECK(snap.decks[1].playing && !snap.decks[0].playing);
+    }
+    CHECK(engine.snapshot().decks[1].positionSeconds > resumed);
+}
+
 TEST_CASE("mix.session_manual_select_keeps_paused_intent") {
     MixEngine engine(kRate);
     MixSession session(engine, makeTestPrepare());
