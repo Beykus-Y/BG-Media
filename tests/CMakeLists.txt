@@ -2,6 +2,7 @@ add_executable(bgmedia_tests
     test_main.cpp
     test_audio.cpp
     test_prefix_wav.cpp
+    test_readiness_coordinator.cpp
     test_streaming_mock_render.cpp
     test_engine_window_pcm_parity.cpp
     test_pcm_coverage.cpp
@@ -81,7 +82,7 @@ if(MSVC)
     target_compile_definitions(bgmedia_tests PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX)
 endif()
 
-foreach(test_name audio analysis cache pcm_coverage sync choreography motion timeline warp sync31 vrm retarget dance motion32 quality spatial spring intent planner elbow soft_ik triangle alive beat_clock mix ui wave)
+foreach(test_name audio analysis cache pcm_coverage readiness_coordinator sync choreography motion timeline warp sync31 vrm retarget dance motion32 quality spatial spring intent planner elbow soft_ik triangle alive beat_clock mix ui wave)
     add_test(NAME bgmedia.${test_name} COMMAND bgmedia_tests ${test_name}.)
     set_tests_properties(bgmedia.${test_name} PROPERTIES
         TIMEOUT 120
