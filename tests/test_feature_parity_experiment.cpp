@@ -315,6 +315,12 @@ TEST_CASE(mix.feature_parity_full_coverage_tracks_and_plan) {
     CHECK(!ordinaryA.features.vocal.regions.empty());
     CHECK(ordinaryA.features.harmony.camelotCode == "8A");
     CHECK(ordinaryB.features.harmony.camelotCode == "8B");
+    CHECK(relativeOrdinary.type == TransitionType::PhraseAware);
+    CHECK(relativeOrdinary.strategy == MixStrategyKind::SmoothBlend);
+    compareNear(relativeOrdinary.transitionStartA, 4.3528, 0.05);
+    compareNear(relativeOrdinary.startB, 0.354834, 0.02);
+    compareNear(relativeOrdinary.scoreBreakdown.harmonicScore, 0.600714, 0.03);
+    compareNear(relativeOrdinary.scoreBreakdown.vocalSafetyScore, 0.812699, 0.03);
 
     MixPlan clashOrdinary, clashPositional;
     Prepared clashA, clashB;
@@ -324,6 +330,15 @@ TEST_CASE(mix.feature_parity_full_coverage_tracks_and_plan) {
     CHECK(clashA.features.harmony.camelotCode == "8A");
     CHECK(clashB.features.harmony.camelotCode == "2B");
     CHECK(clashB.features.vocal.available);
+    CHECK(clashOrdinary.type == TransitionType::SmartCrossfade);
+    CHECK(clashOrdinary.strategy == MixStrategyKind::VocalHandoff);
+    compareNear(clashOrdinary.transitionStartA, 8.3543, 0.05);
+    compareNear(clashOrdinary.startB, 0.354862, 0.02);
+    compareNear(clashOrdinary.scoreBreakdown.harmonicScore, 0.370434, 0.03);
+    compareNear(clashOrdinary.scoreBreakdown.vocalSafetyScore, 0.830339, 0.03);
+    CHECK(relativeOrdinary.type != clashOrdinary.type);
+    CHECK(relativeOrdinary.scoreBreakdown.harmonicScore >
+          clashOrdinary.scoreBreakdown.harmonicScore + 0.15f);
 }
 
 TEST_CASE(mix.feature_parity_partial_positioned_pcm_is_not_ready) {
