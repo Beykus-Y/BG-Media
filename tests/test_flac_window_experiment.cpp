@@ -27,11 +27,16 @@ public:
         std::size_t calls = 0;
         std::uint64_t bytes = 0;
         std::size_t spanCount = 0;
+        std::size_t missingCount = 0;
     };
     struct ReadStats {
         std::size_t calls = 0;
         std::uint64_t bytes = 0;
         std::uint64_t uniqueBytes = 0;
+        std::size_t missingReads = 0;
+        std::uint64_t lastMissingStart = 0;
+        std::uint64_t lastMissingEnd = 0;
+        std::uint64_t maximumMissingEnd = 0;
         [[nodiscard]] std::uint64_t rereadBytes() const noexcept {
             return bytes - uniqueBytes;
         }
@@ -60,6 +65,7 @@ public:
         }
 
         if (offset >= extent_.availableBytes) {
+            if (!atFinalEnd(offset)) missingSpans_.emplace_back(offset, offset + destination.size());
             return {atFinalEnd(offset) ? ReadStatus::EndOfFile
                                        : ReadStatus::WouldBlock,
                     0};
@@ -78,6 +84,7 @@ public:
         const std::uint64_t end = offset + count;
         const bool finalEnd = extent_.final ||
             (extent_.totalBytes && end >= *extent_.totalBytes);
+        if (!finalEnd) missingSpans_.emplace_back(end, offset + destination.size());
         return {finalEnd ? ReadStatus::EndOfFile : ReadStatus::WouldBlock,
                 count};
     }
@@ -97,7 +104,7 @@ public:
     void armCancellation() noexcept { cancelArmed_ = true; }
     void clearCancellation() noexcept { cancelArmed_ = false; }
     [[nodiscard]] Checkpoint checkpoint() const noexcept {
-        return {readCalls_, bytesRead_, readSpans_.size()};
+        return {readCalls_, bytesRead_, readSpans_.size(), missingSpans_.size()};
     }
     [[nodiscard]] ReadStats statsSince(Checkpoint checkpoint) const {
         std::vector<std::pair<std::uint64_t, std::uint64_t>> spans(
@@ -119,7 +126,16 @@ public:
             }
             unique += end - begin;
         }
-        return {readCalls_ - checkpoint.calls, bytesRead_ - checkpoint.bytes, unique};
+        const auto missingBegin = missingSpans_.begin() +
+            static_cast<std::ptrdiff_t>(checkpoint.missingCount);
+        const auto missingCount = static_cast<std::size_t>(missingSpans_.end() - missingBegin);
+        const std::uint64_t lastMissingStart = missingCount ? missingBegin[missingCount - 1].first : 0;
+        const std::uint64_t lastMissingEnd = missingCount ? missingBegin[missingCount - 1].second : 0;
+        std::uint64_t maximumMissingEnd = 0;
+        for (auto it = missingBegin; it != missingSpans_.end(); ++it)
+            maximumMissingEnd = std::max(maximumMissingEnd, it->second);
+        return {readCalls_ - checkpoint.calls, bytesRead_ - checkpoint.bytes, unique,
+                missingCount, lastMissingStart, lastMissingEnd, maximumMissingEnd};
     }
 
 private:
@@ -133,6 +149,7 @@ private:
     std::size_t readCalls_ = 0;
     std::uint64_t bytesRead_ = 0;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> readSpans_;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> missingSpans_;
     bool cancelArmed_ = false;
 };
 
@@ -250,6 +267,48 @@ struct RangeResult {
     std::uint64_t framesRead = 0;
     ReadStatus callbackStatus = ReadStatus::Ok;
     std::vector<float> samples;
+};
+
+// Caller-side experiment only: retry after a failed read once the monotone
+// byte watermark covers the last interval the decoder actually requested.
+class MissingRangeRetryGate {
+public:
+    [[nodiscard]] bool shouldAttempt(std::uint64_t available, bool final,
+                                     std::uint64_t seekEpoch) const noexcept {
+        if (cancelled_) return false;
+        if (!hasAttempt_ || seekEpoch != lastSeekEpoch_) return true;
+        if (final && !lastAttemptWasFinal_) return true;
+        if (available <= lastAttemptAvailable_ || lastStatus_ != ReadStatus::WouldBlock)
+            return false;
+        return available >= missingUntil_;
+    }
+
+    void noteAttempt(std::uint64_t available, bool final, std::uint64_t seekEpoch,
+                     ReadStatus status, std::uint64_t missingUntil) noexcept {
+        hasAttempt_ = true;
+        lastAttemptAvailable_ = available;
+        lastAttemptWasFinal_ = final;
+        lastSeekEpoch_ = seekEpoch;
+        lastStatus_ = status;
+        missingUntil_ = status == ReadStatus::WouldBlock ? missingUntil : 0;
+        if (status == ReadStatus::Cancelled) cancelled_ = true;
+    }
+
+    void cancel() noexcept { cancelled_ = true; }
+    void resumeAfterCancellation() noexcept {
+        cancelled_ = false;
+        hasAttempt_ = false;
+        missingUntil_ = 0;
+    }
+
+private:
+    bool hasAttempt_ = false;
+    bool lastAttemptWasFinal_ = false;
+    bool cancelled_ = false;
+    std::uint64_t lastAttemptAvailable_ = 0;
+    std::uint64_t lastSeekEpoch_ = 0;
+    std::uint64_t missingUntil_ = 0;
+    ReadStatus lastStatus_ = ReadStatus::Ok;
 };
 
 const char* readStatusName(ReadStatus status) noexcept {
@@ -469,7 +528,11 @@ TEST_CASE(audio.flac_same_window_reopen_read_byte_accounting) {
                   << " read_calls=" << attemptStats.calls
                   << " source_bytes=" << attemptStats.bytes
                   << " unique_bytes=" << attemptStats.uniqueBytes
-                  << " reread_bytes=" << attemptStats.rereadBytes() << '\n';
+                  << " reread_bytes=" << attemptStats.rereadBytes()
+                  << " missing_reads=" << attemptStats.missingReads
+                  << " last_missing=" << attemptStats.lastMissingStart << ':'
+                  << attemptStats.lastMissingEnd
+                  << " max_missing_end=" << attemptStats.maximumMissingEnd << '\n';
     }
     const auto series = growing.statsSince(seriesStart);
     CHECK(attempt == 4);
@@ -478,6 +541,150 @@ TEST_CASE(audio.flac_same_window_reopen_read_byte_accounting) {
               << " source_bytes=" << series.bytes
               << " unique_bytes=" << series.uniqueBytes
               << " reread_bytes=" << series.rereadBytes() << '\n';
+}
+
+TEST_CASE(audio.flac_missing_range_retry_gate_ab) {
+    using namespace bgmedia;
+    const auto fixture = std::filesystem::path(BGMEDIA_TEST_FIXTURE_DIR) /
+                         "flac_window_synthetic.flac";
+    const auto bytes = readFile(fixture);
+    const auto oracle = MiniaudioDecoder{}.decode(fixture);
+    REQUIRE(oracle.ok);
+    const auto totalFrames = oracle.audio.frameCount();
+    const auto firstAudioByte = firstAudioFrameOffset(bytes);
+    constexpr std::uint64_t target = 33075;
+    constexpr std::uint64_t requestedFrames = 1024;
+    const auto firstPrefix = firstAudioByte + 256;
+    REQUIRE(target + requestedFrames < totalFrames);
+
+    struct FeedEvent { std::uint64_t available; bool final; };
+    struct SeriesResult {
+        std::uint64_t opens = 0;
+        std::uint64_t sourceBytes = 0;
+        std::uint64_t firstExactAvailable = 0;
+        std::uint64_t skippedGrowths = 0;
+        std::uint64_t firstMissingWatermark = 0;
+    };
+
+    const auto run = [&](const std::vector<FeedEvent>& feed, bool gated) {
+        GrowingFlacBytes source(bytes);
+        MissingRangeRetryGate gate;
+        SeriesResult summary;
+        std::uint64_t lastAttemptAvailable = 0;
+        bool hasAttempt = false;
+        bool lastAttemptFinal = false;
+        std::uint64_t lastSkippedWatermark = 0;
+        std::uint64_t seekEpoch = 1;
+        for (const auto event : feed) {
+            source.publish(event.available, event.final, bytes.size());
+            const bool shouldAttempt = gated
+                ? gate.shouldAttempt(event.available, event.final, seekEpoch)
+                : (!hasAttempt || event.available > lastAttemptAvailable ||
+                   (event.final && !lastAttemptFinal));
+            if (!shouldAttempt) {
+                if (event.available > lastAttemptAvailable &&
+                    event.available != lastSkippedWatermark) {
+                    ++summary.skippedGrowths;
+                    lastSkippedWatermark = event.available;
+                }
+                continue;
+            }
+
+            const auto checkpoint = source.checkpoint();
+            const auto result = readWindow(source, target, requestedFrames);
+            const auto stats = source.statsSince(checkpoint);
+            ++summary.opens;
+            summary.sourceBytes += stats.bytes;
+            if (summary.opens == 1) summary.firstMissingWatermark = stats.maximumMissingEnd;
+            hasAttempt = true;
+            lastAttemptAvailable = event.available;
+            lastAttemptFinal = event.final;
+            if (gated) {
+                gate.noteAttempt(event.available, event.final, seekEpoch,
+                                 result.callbackStatus, stats.maximumMissingEnd);
+            }
+            REQUIRE(result.opened);
+            CHECK(result.framesRead <= requestedFrames);
+            if (result.framesRead != 0) {
+                const auto oracleStart = oracle.audio.samples.begin() +
+                    static_cast<std::ptrdiff_t>(target * oracle.audio.channels);
+                CHECK(std::equal(result.samples.begin(), result.samples.end(), oracleStart));
+            }
+            if (result.framesRead == requestedFrames) {
+                summary.firstExactAvailable = event.available;
+                break;
+            }
+        }
+        return summary;
+    };
+
+    // Same deterministic publication sequence for both policies. Duplicate
+    // notifications at unchanged extents model repeated wakeups, not growth.
+    const std::vector<FeedEvent> fineChunks = {
+        {firstPrefix, false}, {firstPrefix, false},
+        {bytes.size() / 2, false}, {bytes.size() / 2, false},
+        {bytes.size() * 3 / 4, false}, {bytes.size() * 3 / 4, false},
+        {bytes.size() * 19 / 20, false}, {bytes.size() * 19 / 20, false},
+        {bytes.size(), true}, {bytes.size(), true},
+    };
+    const auto fineBaseline = run(fineChunks, false);
+    const auto fineGated = run(fineChunks, true);
+    REQUIRE(fineBaseline.firstExactAvailable != 0);
+    CHECK(fineGated.firstExactAvailable == fineBaseline.firstExactAvailable);
+    CHECK(fineGated.firstExactAvailable < bytes.size());
+    CHECK(fineGated.opens < fineBaseline.opens);
+    CHECK(fineGated.skippedGrowths > 0);
+    CHECK(fineGated.sourceBytes < fineBaseline.sourceBytes);
+
+    // Coarse feed crosses the first observed missing watermark in one jump.
+    // It is a deliberately low-opportunity case: the gate should not invent a win.
+    const std::vector<FeedEvent> coarseChunks = {
+        {firstPrefix, false}, {bytes.size() - 256, false}, {bytes.size(), true},
+    };
+    const auto coarseBaseline = run(coarseChunks, false);
+    const auto coarseGated = run(coarseChunks, true);
+    REQUIRE(coarseBaseline.firstExactAvailable != 0);
+    CHECK(coarseGated.firstExactAvailable == coarseBaseline.firstExactAvailable);
+    CHECK(coarseGated.opens == coarseBaseline.opens);
+    CHECK(coarseGated.sourceBytes == coarseBaseline.sourceBytes);
+
+    std::cout << "FLAC missing-range gate: fixture_bytes=" << bytes.size()
+              << " target_frame=" << target << " requested_frames=" << requestedFrames
+              << " fine_baseline_opens=" << fineBaseline.opens
+              << " fine_gate_opens=" << fineGated.opens
+              << " fine_baseline_source_bytes=" << fineBaseline.sourceBytes
+              << " fine_gate_source_bytes=" << fineGated.sourceBytes
+              << " fine_bytes_saved=" << (fineBaseline.sourceBytes - fineGated.sourceBytes)
+              << " first_attempt_missing_watermark=" << fineGated.firstMissingWatermark
+              << " fine_skipped_growths=" << fineGated.skippedGrowths
+              << " first_exact_available_bytes=" << fineGated.firstExactAvailable
+              << " bytes_added_to_exact=" << (fineGated.firstExactAvailable - firstPrefix)
+              << " coarse_opens=" << coarseBaseline.opens << ':' << coarseGated.opens
+              << " coarse_source_bytes=" << coarseBaseline.sourceBytes << ':'
+              << coarseGated.sourceBytes
+              << " coarse_first_exact_available=" << coarseGated.firstExactAvailable << "\n";
+}
+
+TEST_CASE(audio.flac_missing_range_retry_gate_cancel_final_and_seek) {
+    MissingRangeRetryGate gate;
+    constexpr std::uint64_t start = 8542;
+    constexpr std::uint64_t requiredEnd = 12638;
+    REQUIRE(gate.shouldAttempt(start, false, 1));
+    gate.noteAttempt(start, false, 1, ReadStatus::WouldBlock, requiredEnd);
+    CHECK(!gate.shouldAttempt(start, false, 1)); // duplicate wakeup, no growth
+    CHECK(!gate.shouldAttempt(requiredEnd - 1, false, 1));
+    CHECK(gate.shouldAttempt(requiredEnd, false, 1));
+
+    gate.noteAttempt(requiredEnd, false, 1, ReadStatus::WouldBlock, requiredEnd + 4096);
+    CHECK(gate.shouldAttempt(requiredEnd, true, 1)); // finality is a new input
+    gate.noteAttempt(requiredEnd, true, 1, ReadStatus::EndOfFile, requiredEnd + 4096);
+    CHECK(!gate.shouldAttempt(requiredEnd, true, 1));
+    CHECK(gate.shouldAttempt(requiredEnd, true, 2)); // seek invalidates old watermark
+
+    gate.cancel();
+    CHECK(!gate.shouldAttempt(requiredEnd + 8192, false, 3));
+    gate.resumeAfterCancellation();
+    CHECK(gate.shouldAttempt(requiredEnd + 8192, false, 3));
 }
 
 TEST_CASE(audio.flac_known_length_truncation_cancel_and_declared_eof) {
