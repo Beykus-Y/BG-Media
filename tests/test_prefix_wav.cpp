@@ -1,6 +1,8 @@
 #include "framework.hpp"
 #include "bgmedia/audio/experimental/PrefixWavDecoder.hpp"
 #include "bgmedia/audio/experimental/PcmWindowCache.hpp"
+#include "bgmedia/audio/experimental/RenderWindowEpochs.hpp"
+#include <thread>
 #include "bgmedia/audio/WavDecoder.hpp"
 #if defined(BGMEDIA_HAVE_MINIAUDIO) && BGMEDIA_HAVE_MINIAUDIO
 #include "bgmedia/audio/MiniaudioDecoder.hpp"
@@ -517,4 +519,137 @@ TEST_CASE(audio.pcm_window_lru_and_cancelled_fill) {
     REQUIRE(reference.ok);
     checkWindow(resumed, reference.audio, 0, 2000);
     CHECK(!resumed.cacheHit);
+}
+
+TEST_CASE(audio.render_window_epoch_lifetime_and_backpressure) {
+    Fixture f;
+    PcmWindowCache cache(3 * 64 * 2 * sizeof(float));
+    cache.bind(completeSource(f));
+    auto a = cache.read(0, 64);
+    REQUIRE(a.status == WindowStatus::Ok);
+    RenderWindowEpochs<2> epochs;
+    std::cout << "native epoch atomics lock-free=" << epochs.lockFree() << '\n';
+    if (!epochs.lockFree()) {
+        CHECK(epochs.publish(a.owner) == RenderWindowEpochs<2>::Publish::NotLockFree);
+        CHECK(epochs.beginEpoch() == nullptr);
+        epochs.endEpoch();
+        return;
+    }
+    using Status = RenderWindowEpochs<2>::Publish;
+    epochs.setGeneration(a.owner->generation());
+    CHECK(epochs.publish(a.owner) == Status::Ok);
+    auto weak = std::weak_ptr<const PcmWindow>(a.owner);
+    const auto* captured = epochs.beginEpoch();
+    REQUIRE(captured == a.owner.get());
+    a = {};
+    cache.bind(completeSource(f)); // old cache index removed, slot keeps ownership
+    auto b = cache.read(64, 64);
+    REQUIRE(b.status == WindowStatus::Ok);
+    epochs.setGeneration(b.owner->generation());
+    CHECK(epochs.publish(weak.lock()) == Status::StaleGeneration);
+    CHECK(epochs.publish(b.owner) == Status::Ok);
+    CHECK(epochs.publish(b.owner) == Status::Backpressure);
+    epochs.reclaim();
+    CHECK(!weak.expired());
+    CHECK(captured->samples()[0] == -1.0f);
+    CHECK(cache.retainedBytes() == 2 * 64 * 2 * sizeof(float));
+    epochs.endEpoch();
+    CHECK(!weak.expired()); // no owner release on render
+    epochs.reclaim();
+    CHECK(weak.expired());
+    REQUIRE(epochs.beginEpoch() == b.owner.get());
+    epochs.endEpoch();
+    epochs.reclaim();
+    CHECK(epochs.publish(b.owner) == Status::Ok);
+    epochs.setGeneration(b.owner->generation() + 1);
+    CHECK(epochs.beginEpoch() == nullptr); // stale queued window consumed
+    epochs.endEpoch();
+    epochs.reclaim();
+    epochs.setGeneration(b.owner->generation());
+    CHECK(epochs.publish(b.owner) == Status::Ok);
+    REQUIRE(epochs.beginEpoch() == b.owner.get());
+    CHECK(epochs.publish(b.owner) == Status::Ok); // second queued slot survives stop
+    epochs.requestStop();
+    CHECK(epochs.publish(b.owner) == Status::Stopped);
+    auto last = std::weak_ptr<const PcmWindow>(b.owner);
+    b = {};
+    cache.bind(nullptr);
+    epochs.reclaim(); // stop cannot invalidate the borrowed pointer
+    epochs.endEpoch();
+    CHECK(epochs.beginEpoch() == nullptr);
+    epochs.endEpoch();
+    CHECK(!last.expired());
+    epochs.clearAfterJoin(); // simulated consumer now quiescent
+    CHECK(last.expired());
+    CHECK(cache.retainedBytes() == 0);
+}
+
+TEST_CASE(audio.render_window_epoch_threaded_stress) {
+    Fixture f;
+    const auto reference = WavDecoder{}.decode(f.full);
+    REQUIRE(reference.ok);
+    constexpr std::size_t windowBytes = 64 * 2 * sizeof(float);
+    PcmWindowCache cache(4 * windowBytes);
+    cache.bind(completeSource(f));
+    auto initial = cache.read(0, 64);
+    REQUIRE(initial.owner);
+    RenderWindowEpochs<3> epochs;
+    if (!epochs.lockFree()) return;
+    epochs.setGeneration(initial.owner->generation());
+    initial = {};
+    constexpr unsigned count = 50000;
+    const auto offset = [](unsigned i) { return (i % 40) * 64; };
+    std::atomic<bool> failed{false};
+    std::atomic<unsigned> received{0};
+    std::jthread consumer([&](std::stop_token stop) {
+        unsigned i = 0;
+        while (i < count && !stop.stop_requested()) {
+            const auto* window = epochs.beginEpoch();
+            const bool present = window != nullptr;
+            if (present) {
+                if (window->startFrame() != offset(i) || window->samples().size() != 128 ||
+                    !std::equal(window->samples().begin(), window->samples().end(),
+                                reference.audio.samples.begin() + offset(i) * 2))
+                    failed.store(true, std::memory_order_relaxed);
+                ++i;
+            }
+            epochs.endEpoch();
+            if (!present) std::this_thread::yield();
+        }
+        received.store(i, std::memory_order_release);
+    });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    unsigned sent = 0;
+    while (sent < count && std::chrono::steady_clock::now() < deadline) {
+        epochs.reclaim();
+        auto next = cache.read(offset(sent), 64);
+        if (next.status == WindowStatus::BudgetExceeded) {
+            std::this_thread::yield();
+            continue;
+        }
+        if (!next.owner) {
+            failed.store(true, std::memory_order_relaxed);
+            break;
+        }
+        const auto status = epochs.publish(next.owner);
+        if (status == RenderWindowEpochs<3>::Publish::Ok) ++sent;
+        else if (status != RenderWindowEpochs<3>::Publish::Backpressure) {
+            failed.store(true, std::memory_order_relaxed);
+            break;
+        } else std::this_thread::yield();
+        if (cache.retainedBytes() > cache.budgetBytes())
+            failed.store(true, std::memory_order_relaxed);
+    }
+    while (received.load(std::memory_order_acquire) < count &&
+           std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+    epochs.requestStop();
+    consumer.request_stop();
+    consumer.join();
+    epochs.clearAfterJoin();
+    CHECK(sent == count);
+    CHECK(received.load() == count);
+    CHECK(!failed.load());
+    CHECK(cache.peakRetainedBytes() <= 4 * windowBytes);
+    cache.bind(nullptr);
+    CHECK(cache.retainedBytes() == 0);
 }

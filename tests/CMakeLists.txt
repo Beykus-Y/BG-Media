@@ -4,6 +4,7 @@ add_executable(bgmedia_tests
     test_prefix_wav.cpp
     test_pcm_coverage.cpp
     test_analysis.cpp
+    test_global_analysis_experiment.cpp
     test_cache.cpp
     test_sync.cpp
     test_choreography.cpp
@@ -26,6 +27,7 @@ add_executable(bgmedia_tests
     test_alive.cpp
     test_beat_clock.cpp
     test_mix.cpp
+    test_dsp_window_coverage.cpp
     test_ui.cpp
     test_wave.cpp
     test_wave_real.cpp
