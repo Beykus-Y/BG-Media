@@ -5422,3 +5422,33 @@ TEST_CASE("mix.engine_seek_tail_does_not_survive_eof") {
     // The restart must fade in, not begin with a stale +0.4 sample.
     CHECK(std::abs(block[0]) < 0.05f);
 }
+
+TEST_CASE("mix.issue87_full_pcm_planner_regression_baseline") {
+    // Deterministic full-analysis fixture from analysisFor/planMetric. This
+    // pins the existing planner result; it says nothing about streaming parity.
+    const MixPlan first = planMetric(123.0, 125.0);
+    const MixPlan repeated = planMetric(123.0, 125.0);
+    for (const MixPlan* plan : {&first, &repeated}) {
+        REQUIRE(plan->valid);
+        CHECK(plan->type == TransitionType::PhraseAware);
+        CHECK(plan->requestedType == TransitionType::SmartCrossfade);
+        CHECK(plan->tempoMatchKind == TempoMatchKind::MetricWithStretch);
+        CHECK(plan->fallbackReason.empty());
+        CHECK_NEAR(plan->transitionStartA, 35.6098, 0.01);
+        CHECK_NEAR(plan->transitionEndA, 43.73984, 0.01);
+        CHECK_NEAR(plan->startB, 0.0, 0.01);
+        CHECK_NEAR(plan->duration, 8.0, 0.01);
+        CHECK(plan->phaseMeasured);
+        CHECK(plan->phasePairs >= 3);
+        CHECK(plan->phaseP95Ms <= 1.0); // synthetic regular grid: small numerical tolerance
+        CHECK(plan->tempoRatioAEnd > 0.98 && plan->tempoRatioAEnd < 1.02);
+        CHECK_NEAR(plan->tempoRatioB, 1.0, 1e-6);
+    }
+    CHECK(first.type == repeated.type);
+    CHECK(first.tempoMatchKind == repeated.tempoMatchKind);
+    CHECK_NEAR(first.transitionStartA, repeated.transitionStartA, 1e-9);
+    CHECK_NEAR(first.transitionEndA, repeated.transitionEndA, 1e-9);
+    CHECK_NEAR(first.startB, repeated.startB, 1e-9);
+    CHECK_NEAR(first.duration, repeated.duration, 1e-9);
+    CHECK_NEAR(first.phaseP95Ms, repeated.phaseP95Ms, 1e-9);
+}
