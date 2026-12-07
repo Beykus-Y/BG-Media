@@ -1,8 +1,11 @@
 #include "framework.hpp"
 
 #include "bgmedia/mix/MixPlanner.hpp"
+#include "bgmedia/mix/MixSession.hpp"
 
 #include <algorithm>
+#include <chrono>
+#include <thread>
 #include <limits>
 #include <vector>
 
@@ -139,4 +142,66 @@ TEST_CASE("mix.source_cues_leave_explicit_and_live_control_unchanged") {
     local.currentPositionA = hinted.currentPositionA = -1.0;
     local.type = hinted.type = TransitionType::DirectCut;
     expectSamePlans(f.plans(local), f.plans(hinted));
+}
+
+TEST_CASE("mix.source_cues_win_local_ranking_and_reach_scheduled_playback") {
+    Fixture f;
+    f.b.sections = Fixture::makeAnalysis(f.b.info.duration, 9.0).sections;
+    for (auto& frame : f.featuresB.frames) {
+        if (frame.time >= 9.5) {
+            frame.energy = 0.0f;
+            frame.active = false;
+        }
+    }
+
+    auto run = [&](bool withHint) {
+        constexpr std::uint32_t rate = 8000;
+        MixEngine engine(rate);
+        MixSession session(engine, [&](const std::filesystem::path& path, PreparedMixTrack& out,
+                                       std::string&, auto) {
+            const bool incoming = path.filename() == "incoming.wav";
+            const auto& analysis = incoming ? f.b : f.a;
+            auto pcm = std::make_shared<PcmTrack>();
+            pcm->sampleRate = rate;
+            pcm->channels = 2;
+            pcm->samples.assign(static_cast<std::size_t>(analysis.info.duration * rate * 2), 0.1f);
+            out.audio = std::move(pcm);
+            out.analysis = std::make_shared<AnalysisResult>(analysis);
+            out.features = std::make_shared<MixFeatureMap>(incoming ? f.featuresB : f.featuresA);
+            return true;
+        });
+        MixCueHints hints;
+        if (withHint) {
+            hints.sourceDuration = f.b.info.duration;
+            hints.mixFadeIn = MixCueWindow{1.25, 2.5};
+        }
+        session.addTrack("outgoing.wav");
+        session.addTrack("incoming.wav", hints);
+        std::vector<float> audio(160);
+        const auto pump = [&] {
+            session.update();
+            engine.render(audio.data(), 80);
+        };
+        for (int i = 0; i < 500 && !session.snapshot().preview.valid; ++i) {
+            pump();
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        session.play();
+        pump();
+        const auto planned = session.snapshot().preview;
+        REQUIRE(planned.valid);
+        CHECK(sourceCue(planned.alternatives.front()) == withHint);
+        REQUIRE(session.seekDeck(DeckId::A, planned.overallStartA()));
+        for (int i = 0; i < 10 && !session.snapshot().hasExecutedPlan; ++i) pump();
+        const auto snap = session.snapshot();
+        REQUIRE(snap.hasExecutedPlan);
+        CHECK(snap.engine.phase == TransitionPhase::Running);
+        CHECK_NEAR(snap.executed.startB, planned.startB, 1e-4);
+        CHECK_NEAR(snap.executed.transitionStartA, planned.transitionStartA, 1e-4);
+        CHECK_NEAR(snap.executed.duration, planned.duration, 1e-4);
+        return snap.executed.startB;
+    };
+
+    CHECK_NEAR(run(false), 9.0, 1e-3);
+    CHECK_NEAR(run(true), 1.25, 1e-3);
 }
