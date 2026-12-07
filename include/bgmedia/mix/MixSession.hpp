@@ -57,6 +57,8 @@ public:
 
     // Queue management. addTrack returns 0 when the path is empty.
     std::uint64_t addTrack(const std::filesystem::path& path);
+    // Association is per queue id, even if another occurrence uses the same path.
+    std::uint64_t addTrack(const std::filesystem::path& path, MixCueHints cueHints);
     std::vector<std::uint64_t> addTracks(
         const std::vector<std::filesystem::path>& paths);
     bool removeTrack(std::uint64_t id);
@@ -151,6 +153,7 @@ private:
         std::uint64_t id = 0;
         std::filesystem::path path;
         std::string name;
+        MixCueHints cueHints;
         QueueState state = QueueState::Pending;
         float progress = 0.0f;
         std::shared_ptr<const PcmTrack> audio;

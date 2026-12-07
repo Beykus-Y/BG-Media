@@ -2265,6 +2265,32 @@ MixCandidate candidateFromPlan(const MixPlan& p, int rank, double localBpmA, int
     return c;
 }
 
+// Do not accept shortened/alternate audio on duration alone: the caller
+// must already have matched the asset. This also rejects malformed windows or
+// catalog annotations well away from the head/tail of the decoded source.
+std::optional<double> cueSeed(const MixCueHints& hints, double duration,
+                              bool incoming) {
+    if (!std::isfinite(duration) || duration <= 0.0 ||
+        !std::isfinite(hints.sourceDuration) ||
+        std::abs(hints.sourceDuration - duration) > 0.30) {
+        return {};
+    }
+    const auto validate = [&](const std::optional<MixCueWindow>& w) -> std::optional<double> {
+        if (!w || !std::isfinite(w->start) || !std::isfinite(w->stop) ||
+            w->start < 0.0 || w->stop > duration || w->stop <= w->start ||
+            w->stop - w->start > 32.0) {
+            return {};
+        }
+        if (incoming ? w->stop > std::min(16.0, duration * 0.20)
+                     : w->start < duration - std::min(32.0, duration * 0.25)) {
+            return {};
+        }
+        return w->start;
+    };
+    const auto preferred = validate(incoming ? hints.mixFadeIn : hints.mixFadeOut);
+    return preferred ? preferred : validate(incoming ? hints.fadeIn : hints.fadeOut);
+}
+
 std::vector<MixPlan> evaluateCandidatePlans(
     const PlannerConfig& config,
     const AnalysisResult& a,
@@ -2424,6 +2450,53 @@ std::vector<MixPlan> evaluateCandidatePlans(
                 }
             }
         }
+    }
+
+    // Keep every original local candidate. Add at most three proposals at the
+    // normal local duration, only for an adaptive automatic SmartCrossfade with
+    // decoded PCM analysis. Ranking never gives a candidate credit for its source.
+    if (config.adaptive && request.type == TransitionType::SmartCrossfade &&
+        request.requestedDuration <= 0.0 && request.currentPositionA < 0.0 &&
+        featuresA->info.fromPcm && featuresB->info.fromPcm) {
+        const double hintA = cueSeed(request.cueHintsA, a.info.duration, false).value_or(-1.0);
+        const double hintB = cueSeed(request.cueHintsB, b.info.duration, true).value_or(-1.0);
+        const auto repeats = [](const std::vector<double>& starts, double hint) {
+            return std::any_of(starts.begin(), starts.end(),
+                               [&](double existing) { return std::abs(existing - hint) < 0.45; });
+        };
+        const bool usableA = hintA >= 0.0 && hintA + 1.5 <= musicalEnd(a, featuresA) &&
+                             !repeats(startsA, hintA);
+        const bool usableB = hintB >= 0.0 && config.preferPhraseBoundaries &&
+                             hintB >= featuresB->audible.audibleStart - 0.15 &&
+                             !repeats(startsB, hintB);
+        const auto addHintPlan = [&](double sA, double sB) {
+            CandidateOverride overrideSpec;
+            overrideSpec.active = true;
+            overrideSpec.targetStartA = sA;
+            overrideSpec.targetStartB = sB;
+            overrideSpec.targetDuration = baseline.duration;
+            overrideSpec.forceImpactCut = baseline.duration <= 2.2;
+            MixPlan p = planSingleCandidate(config, a, b, featuresA, featuresB, request, overrideSpec);
+            if (!p.valid || p.scoreBreakdown.severeVocalClash ||
+                p.scoreBreakdown.prematureDropExit ||
+                p.transitionEndA + 0.02 < baseline.transitionEndA ||
+                p.startB > baseline.startB + 0.02) {
+                return;
+            }
+            const auto equivalent = [&](const MixPlan& local) {
+                return std::abs(local.transitionStartA - p.transitionStartA) < 0.20 &&
+                       std::abs(local.startB - p.startB) < 0.20 &&
+                       std::abs(local.duration - p.duration) < 0.25 &&
+                       local.strategy == p.strategy;
+            };
+            if (std::any_of(plans.begin(), plans.end(), equivalent)) return;
+            p.reasons.push_back("Optional source cue; ranked using local analysis");
+            p.scoreBreakdown.summary += " (source cue; local ranking)";
+            plans.push_back(std::move(p));
+        };
+        if (usableA) addHintPlan(hintA, baseline.startB);
+        if (usableB) addHintPlan(baseline.transitionStartA, hintB);
+        if (usableA && usableB) addHintPlan(hintA, hintB);
     }
 
     const float baseTotal = baseline.scoreBreakdown.totalScore;

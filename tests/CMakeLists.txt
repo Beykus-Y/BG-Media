@@ -36,6 +36,7 @@ add_executable(bgmedia_tests
     test_alive.cpp
     test_beat_clock.cpp
     test_mix.cpp
+    test_mix_cue_hints.cpp
     test_dsp_window_coverage.cpp
     test_feature_parity_experiment.cpp
     test_ui.cpp
