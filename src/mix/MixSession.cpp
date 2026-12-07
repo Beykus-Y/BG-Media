@@ -49,6 +49,10 @@ MixSession::~MixSession() {
 }
 
 std::uint64_t MixSession::addTrack(const std::filesystem::path& path) {
+    return addTrack(path, {});
+}
+
+std::uint64_t MixSession::addTrack(const std::filesystem::path& path, MixCueHints cueHints) {
     if (path.empty()) {
         return 0;
     }
@@ -57,6 +61,7 @@ std::uint64_t MixSession::addTrack(const std::filesystem::path& path) {
     item.id = nextId_++;
     item.path = path;
     item.name = fileNameOf(path);
+    item.cueHints = std::move(cueHints);
     item.state = QueueState::Pending;
     items_.push_back(std::move(item));
     return items_.back().id;
@@ -721,6 +726,8 @@ MixPlan MixSession::buildPlan(DeckId from, DeckId to, const MixSnapshot& snap,
         execution ? snap.decks[deckIndex(from)].positionSeconds : -1.0;
     request.autoStart = execution;
     request.trackNameB = b->name;
+    request.cueHintsA = a->cueHints;
+    request.cueHintsB = b->cueHints;
     MixPlan plan = planner.plan(*a->analysis, *b->analysis,
                                 a->features.get(), b->features.get(), request);
     plan.from = from;

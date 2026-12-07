@@ -9,9 +9,26 @@
 #include "bgmedia/mix/MixFeatureMap.hpp"
 #include "bgmedia/mix/MixTypes.hpp"
 
+#include <optional>
 #include <string>
 
 namespace bgmedia::mix {
+
+// Source-media seconds. The host must bind these windows to the verified
+// source asset for this queue occurrence (never to a remix/preview by track ID).
+// Duration is an additional mismatch guard, not proof of asset identity.
+struct MixCueWindow {
+    double start = 0.0;
+    double stop = 0.0;
+};
+
+struct MixCueHints {
+    double sourceDuration = 0.0;
+    std::optional<MixCueWindow> fadeIn;
+    std::optional<MixCueWindow> fadeOut;
+    std::optional<MixCueWindow> mixFadeIn;
+    std::optional<MixCueWindow> mixFadeOut;
+};
 
 struct PlanRequest {
     TransitionType type = TransitionType::SmartCrossfade;
@@ -22,6 +39,9 @@ struct PlanRequest {
     double currentPositionA = -1.0;
     bool autoStart = false;
     std::string trackNameB;
+    // Optional candidate seeds only. They are never used as audible bounds.
+    MixCueHints cueHintsA;
+    MixCueHints cueHintsB;
 };
 
 class MixPlanner {
