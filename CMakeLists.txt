@@ -183,6 +183,7 @@ if(BGMEDIA_BUILD_VOX)
         src/vox/VoxDenoiser.cpp
         src/vox/VoxDsp.cpp
         src/vox/VoxCapi.cpp
+        src/vox/VoxStreamCapi.cpp
         src/vox/VoxTranscribe.cpp
         src/vox/VoxTranscribeCapi.cpp
         src/vox/VoxResample.cpp
