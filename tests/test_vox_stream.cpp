@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -131,4 +132,111 @@ TEST_CASE(vox.stream_vad_adapts_to_quiet_background_without_modifying_pcm) {
     CHECK(detect(stream.get(), rise) == BGM_VOX_STREAM_ACTIVITY_INACTIVE);
     CHECK(detect(stream.get(), rise) == BGM_VOX_STREAM_ACTIVITY_INACTIVE);
     CHECK(detect(stream.get(), rise) == BGM_VOX_STREAM_ACTIVITY_CANDIDATE);
+}
+
+namespace {
+
+constexpr double kTau = 6.2831853071795864769;
+
+struct ToneProjection {
+    double real = 0.0;
+    double imaginary = 0.0;
+
+    void add(std::int16_t sample, double phase) {
+        real += sample * std::cos(phase);
+        imaginary += sample * std::sin(phase);
+    }
+
+    double power() const { return real * real + imaginary * imaginary; }
+};
+
+} // namespace
+
+TEST_CASE(vox.stream_hum_filter_rejects_tone_without_attenuating_off_band_signal) {
+    constexpr std::array<int, 2> modes{
+        BGM_VOX_STREAM_HUM_FILTER_50_HZ, BGM_VOX_STREAM_HUM_FILTER_60_HZ};
+    constexpr std::array<std::uint32_t, 2> rates{16000, 48000};
+    for (const auto rate : rates) {
+        const auto count = rate / 100;
+        for (const auto mode : modes) {
+            auto stream = makeStream(rate, mode);
+            const double hum = mode == BGM_VOX_STREAM_HUM_FILTER_50_HZ ? 50.0 : 60.0;
+            const std::array<double, 3> frequencies{hum, 170.0, 1130.0};
+            std::array<ToneProjection, 3> measuredIn{}, measuredOut{};
+            std::array<std::int16_t, 480> in{}, out{};
+            // Leave 0.8 s for the filter transient; 0.2 s has whole cycles of every tone.
+            for (std::uint32_t block = 0; block < 100; ++block) {
+                for (std::uint32_t i = 0; i < count; ++i) {
+                    const double time = static_cast<double>(count * block + i) / rate;
+                    in[i] = static_cast<std::int16_t>(std::lround(
+                        5000 * std::sin(kTau * hum * time) +
+                        1700 * std::sin(kTau * frequencies[1] * time) +
+                         900 * std::sin(kTau * frequencies[2] * time)));
+                }
+                int activity = -1;
+                REQUIRE(bgm_vox_stream_process_s16(stream.get(), in.data(), count,
+                                                  out.data(), out.size(), &activity) ==
+                        BGM_VOX_STREAM_OK);
+                CHECK(activity == BGM_VOX_STREAM_ACTIVITY_DISABLED);
+                if (block < 80) continue;
+                for (std::uint32_t i = 0; i < count; ++i) {
+                    const double time = static_cast<double>(count * block + i) / rate;
+                    for (std::size_t k = 0; k < frequencies.size(); ++k) {
+                        const double phase = kTau * frequencies[k] * time;
+                        measuredIn[k].add(in[i], phase);
+                        measuredOut[k].add(out[i], phase);
+                    }
+                }
+            }
+            CHECK(measuredIn[0].power() > 0.0);
+            CHECK(measuredOut[0].power() / measuredIn[0].power() < 0.0001); // >40 dB
+            for (std::size_t k = 1; k < frequencies.size(); ++k) {
+                CHECK(measuredIn[k].power() > 0.0);
+                CHECK_NEAR(measuredOut[k].power() / measuredIn[k].power(), 1.0, 0.01);
+            }
+        }
+    }
+}
+
+TEST_CASE(vox.stream_hum_filter_overlap_reset_and_rejected_frame) {
+    constexpr std::uint32_t rate = 16000, count = rate / 100;
+    constexpr int mode = BGM_VOX_STREAM_HUM_FILTER_50_HZ;
+    auto stream = makeStream(rate, mode);
+    auto reference = makeStream(rate, mode);
+    std::array<std::int16_t, count> input{}, output{};
+    std::array<std::int16_t, count + 1> shared{};
+    // Abrupt full-range signal tests int16 saturation as well as filter history.
+    for (std::size_t i = 0; i < input.size(); ++i) {
+        input[i] = i < 80 ? 32767 : -32768;
+    }
+    const auto stepReference = [&] {
+        REQUIRE(bgm_vox_stream_process_s16(reference.get(), input.data(), count,
+                                          output.data(), count, nullptr) == BGM_VOX_STREAM_OK);
+    };
+    stepReference();
+    const auto fromReset = output;
+    std::copy(input.begin(), input.end(), shared.begin());
+    REQUIRE(bgm_vox_stream_process_s16(stream.get(), shared.data(), count,
+                                      shared.data() + 1, count, nullptr) == BGM_VOX_STREAM_OK);
+    CHECK(std::equal(output.begin(), output.end(), shared.begin() + 1));
+
+    const auto saved = shared;
+    int activity = -1;
+    CHECK(bgm_vox_stream_process_s16(stream.get(), input.data(), count, shared.data(),
+                                    count - 1, &activity) == BGM_VOX_STREAM_INVALID_ARGUMENT);
+    CHECK(shared == saved);
+    CHECK(activity == -1);
+
+    stepReference();
+    CHECK(output != fromReset); // A frame boundary is not a reset.
+    std::copy(input.begin(), input.end(), shared.begin() + 1);
+    REQUIRE(bgm_vox_stream_process_s16(stream.get(), shared.data() + 1, count,
+                                      shared.data(), count, nullptr) == BGM_VOX_STREAM_OK);
+    CHECK(std::equal(output.begin(), output.end(), shared.begin()));
+
+    bgm_vox_stream_reset(stream.get());
+    auto inPlace = input;
+    REQUIRE(bgm_vox_stream_process_s16(stream.get(), inPlace.data(), count,
+                                      inPlace.data(), count, nullptr) == BGM_VOX_STREAM_OK);
+    CHECK(inPlace == fromReset);
 }
