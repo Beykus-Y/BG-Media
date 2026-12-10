@@ -240,3 +240,143 @@ TEST_CASE(vox.stream_hum_filter_overlap_reset_and_rejected_frame) {
                                       inPlace.data(), count, nullptr) == BGM_VOX_STREAM_OK);
     CHECK(inPlace == fromReset);
 }
+
+namespace {
+
+constexpr int kDenoise = BGM_VOX_STREAM_DENOISE;
+using MaxFrame = std::array<std::int16_t, 480>;
+
+std::int16_t wideNoise(std::uint32_t& seed) {
+    seed = seed * 1664525u + 1013904223u;
+    return static_cast<std::int16_t>(static_cast<int>(seed >> 20) - 2048);
+}
+
+void calibrate(bgm_vox_stream* stream, std::size_t count, std::uint32_t seed) {
+    MaxFrame noise{};
+    for (int block = 0; block < 40; ++block) {
+        for (std::size_t i = 0; i < count; ++i) noise[i] = wideNoise(seed);
+        REQUIRE(bgm_vox_stream_learn_noise_s16(stream, noise.data(), count) == BGM_VOX_STREAM_OK);
+    }
+}
+
+void denoise(bgm_vox_stream* stream, const std::int16_t* in, std::size_t count,
+             std::int16_t* out) {
+    int activity = -1;
+    REQUIRE(bgm_vox_stream_process_s16(stream, in, count, out, count, &activity) ==
+            BGM_VOX_STREAM_OK);
+    CHECK(activity == BGM_VOX_STREAM_ACTIVITY_DISABLED);
+}
+
+} // namespace
+
+TEST_CASE(vox.stream_denoise_mix_improves_aligned_error_with_bounded_signal_loss) {
+    for (const std::uint32_t rate : {16000u, 48000u}) {
+        const std::size_t count = rate / 100u;
+        auto stream = makeStream(rate, kDenoise);
+        auto bypass = makeStream(rate, BGM_VOX_STREAM_BYPASS);
+        calibrate(stream.get(), count, 3u);
+        std::uint32_t seed = 0x5ca39c01u;
+        MaxFrame clean{}, priorClean{}, mix{}, priorRaw{}, raw{}, output{};
+        double cleanSquared = 0, inError = 0, outError = 0, outProjection = 0;
+        for (std::size_t block = 0; block < 160; ++block) {
+            for (std::size_t i = 0; i < count; ++i) {
+                const double t = static_cast<double>(count * block + i) / rate;
+                const double env = 0.6 + 0.35 * std::sin(kTau * 3.1 * t);
+                clean[i] = static_cast<std::int16_t>(std::lround(env *
+                    (4200 * std::sin(kTau * 230 * t) + 1750 * std::sin(kTau * 690 * t) +
+                     1050 * std::sin(kTau * 1610 * t) + 800 * std::sin(kTau * 3250 * t))));
+                mix[i] = static_cast<std::int16_t>(clean[i] + wideNoise(seed));
+            }
+            denoise(bypass.get(), mix.data(), count, raw.data());
+            denoise(stream.get(), mix.data(), count, output.data());
+            if (block > 9) {
+                for (std::size_t i = 0; i < count; ++i) {
+                    const double ref = priorClean[i];
+                    const double a = priorRaw[i] - ref, b = output[i] - ref;
+                    cleanSquared += ref * ref;
+                    inError += a * a;
+                    outError += b * b;
+                    outProjection += ref * output[i];
+                }
+            }
+            priorRaw = raw;
+            priorClean = clean;
+        }
+        // Compare with actual bypass aligned by one hop, not with a gain-matched proxy.
+        const double improvementDb = 10.0 * std::log10(inError / outError);
+        const double retainedProjection = outProjection / cleanSquared;
+        std::cout << "synthetic mix " << rate << " Hz: aligned error improvement "
+                  << improvementDb << " dB; retained signal projection "
+                  << retainedProjection << '\n';
+        CHECK(improvementDb > 4.0);
+        CHECK(retainedProjection > 0.90);
+        CHECK(retainedProjection < 1.05);
+    }
+}
+
+TEST_CASE(vox.stream_denoise_primes_and_flushes_one_hop_at_both_rates) {
+    for (const std::uint32_t rate : {16000u, 48000u}) {
+        const std::size_t count = rate / 100u;
+        auto stream = makeStream(rate, kDenoise);
+        MaxFrame first{}, second{}, zero{}, output{};
+        first[0] = 32767;
+        first[count - 1] = -32768;
+        second[1] = 1139;
+        second[count - 1] = -2020;
+        denoise(stream.get(), first.data(), count, output.data());
+        CHECK(output == zero);
+        denoise(stream.get(), second.data(), count, output.data());
+        CHECK(output == first);
+        denoise(stream.get(), zero.data(), count, output.data());
+        CHECK(output == second);
+    }
+}
+
+TEST_CASE(vox.stream_denoise_overlap_reject_and_reset_match_fresh_session) {
+    const std::size_t count = 480;
+    auto stream = makeStream(48000, kDenoise);
+    auto reference = makeStream(48000, kDenoise);
+    auto fresh = makeStream(48000, kDenoise);
+    auto bypass = makeStream(48000, BGM_VOX_STREAM_BYPASS);
+    calibrate(stream.get(), count, 13);
+    calibrate(reference.get(), count, 13);
+
+    MaxFrame in{}, expected{}, output{};
+    std::array<std::int16_t, 481> shared{};
+    std::uint32_t seed = 7u;
+    for (auto& sample : in) sample = wideNoise(seed);
+    CHECK(bgm_vox_stream_learn_noise_s16(bypass.get(), in.data(), count) ==
+          BGM_VOX_STREAM_INVALID_ARGUMENT);
+    CHECK(bgm_vox_stream_learn_noise_s16(stream.get(), in.data(), count - 1) ==
+          BGM_VOX_STREAM_INVALID_ARGUMENT);
+    CHECK(bgm_vox_stream_learn_noise_s16(stream.get(), nullptr, count) ==
+          BGM_VOX_STREAM_INVALID_ARGUMENT);
+
+    std::copy(in.begin(), in.end(), shared.begin());
+    denoise(stream.get(), shared.data(), count, shared.data() + 1);
+    denoise(reference.get(), in.data(), count, expected.data());
+    CHECK(std::equal(expected.begin(), expected.end(), shared.begin() + 1));
+
+    const auto saved = shared;
+    int activity = 123;
+    CHECK(bgm_vox_stream_process_s16(stream.get(), in.data(), count, shared.data(),
+                                    count - 1, &activity) == BGM_VOX_STREAM_INVALID_ARGUMENT);
+    CHECK(shared == saved);
+    CHECK(activity == 123);
+    std::copy(in.begin(), in.end(), shared.begin() + 1);
+    denoise(stream.get(), shared.data() + 1, count, shared.data());
+    denoise(reference.get(), in.data(), count, expected.data());
+    CHECK(std::equal(expected.begin(), expected.end(), shared.begin()));
+    CHECK(expected != in); // A properly trained session must not be a silent bypass.
+
+    bgm_vox_stream_reset(stream.get());
+    output = in;
+    denoise(stream.get(), output.data(), count, output.data());
+    denoise(fresh.get(), in.data(), count, expected.data());
+    CHECK(output == expected);
+    output = in;
+    denoise(stream.get(), output.data(), count, output.data());
+    denoise(fresh.get(), in.data(), count, expected.data());
+    CHECK(output == expected);
+    CHECK(output == in); // reset discards profile, gain history and priming
+}
