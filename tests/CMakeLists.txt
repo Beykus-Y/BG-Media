@@ -74,7 +74,12 @@ if(TARGET bgmedia_wave_webrtc)
     endif()
 endif()
 if(TARGET bgmedia_vox)
-    target_sources(bgmedia_tests PRIVATE test_vox.cpp test_vox_transcribe.cpp test_vox_stream.cpp)
+    target_sources(bgmedia_tests PRIVATE
+        test_vox.cpp
+        test_vox_transcribe.cpp
+        test_vox_stream.cpp
+        test_vox_aec_benchmark.cpp
+    )
     target_link_libraries(bgmedia_tests PRIVATE bgmedia_vox)
     target_compile_definitions(bgmedia_tests PRIVATE BGMEDIA_HAVE_VOX=1)
     # With the optional ASR adapter the whisper factory lives in it, so the C ABI
