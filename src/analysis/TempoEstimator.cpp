@@ -1001,16 +1001,17 @@ TempoStructure estimateTempoStructure(const std::vector<float>& env,
         starts.push_back(std::max(0, static_cast<int>(n) - windowFrames));
     }
 
+    // Every start fits a full window, including the final n - windowFrames
+    // alignment above. Each element is overwritten on every pass (masked and
+    // missing low-band samples are explicitly zero), so reuse per-call memory.
+    const auto sliceSize = static_cast<std::size_t>(windowFrames);
+    std::vector<float> slice(sliceSize);
+    std::vector<float> lowSlice(lowEnv ? sliceSize : 0);
     std::vector<TempoWindow> windows;
     double continuity = 0.0;
     double previousValidCentre = -1e9;
     for (int start : starts) {
         const int end = std::min(static_cast<int>(n), start + windowFrames);
-        std::vector<float> slice(static_cast<std::size_t>(end - start), 0.0f);
-        std::vector<float> lowSlice;
-        if (lowEnv) {
-            lowSlice.assign(static_cast<std::size_t>(end - start), 0.0f);
-        }
         double activeCount = 0.0;
         for (int i = start; i < end; ++i) {
             const bool isActive = active.empty() || active[static_cast<std::size_t>(i)] != 0;

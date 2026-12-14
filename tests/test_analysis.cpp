@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -677,6 +678,79 @@ TEST_CASE(analysis.regression_refinement_stays_in_configured_bpm_range) {
     for (const TempoCandidate& candidate : estimate.candidates) {
         CHECK(candidate.bpm >= config.minBpm);
         CHECK(candidate.bpm <= config.maxBpm);
+    }
+}
+
+TEST_CASE(analysis.overlapping_tempo_windows_preserve_masks_and_tail_alignment) {
+    using namespace bgmedia;
+    constexpr double fps = 100.0;
+    AnalysisConfig config;
+    config.detectTempoChanges = true;
+    config.tempoWindowSeconds = 5.0;
+    config.tempoHopSeconds = 1.7;
+
+    // 599/600/601 frames straddle the short-analysis gate. The long case
+    // has fully masked windows, and its final full window is not hop-aligned.
+    for (const std::size_t frames : {599U, 600U, 601U, 1823U}) {
+        std::vector<float> raw(frames, 0.0f);
+        std::vector<float> shortLow(frames - 37, 0.0f);
+        std::vector<std::uint8_t> active(frames, 1);
+        for (std::size_t i = 0; i < frames; ++i) {
+            const bool silent = i < 13 || i >= frames - 7 ||
+                (frames > 1'000 && i >= 345 && i < 1'050);
+            active[i] = silent ? 0 : 1;
+            // Deliberately put different strong pulses behind the mask.
+            raw[i] = (silent ? i % 23 == 4 : i % 50 == 25) ? 1.0f : 0.0f;
+            if (i < shortLow.size()) {
+                shortLow[i] = raw[i];
+            }
+        }
+        auto zeroed = raw;
+        auto paddedLow = shortLow;
+        paddedLow.resize(frames);
+        for (std::size_t i = 0; i < frames; ++i) {
+            if (active[i] == 0) {
+                zeroed[i] = 0.0f;
+                paddedLow[i] = 0.0f;
+            }
+        }
+        const double duration = static_cast<double>(frames) / fps;
+        const double fraction = static_cast<double>(std::count(active.begin(), active.end(), 1)) /
+                                static_cast<double>(frames);
+        const auto global = estimateTempo(zeroed, fps, config, fraction, 0.0, &paddedLow);
+        REQUIRE(global.bpm > 0.0);
+        const auto actual = estimateTempoStructure(raw, active, fps, duration, config, global, &shortLow);
+        const auto clean = estimateTempoStructure(zeroed, active, fps, duration, config, global, &paddedLow);
+        REQUIRE(!actual.segments.empty());
+        CHECK(actual.bpm == clean.bpm);
+        CHECK(actual.confidence == clean.confidence);
+        CHECK(actual.levelConfidence == clean.levelConfidence);
+        CHECK(actual.stable == clean.stable);
+        CHECK(actual.octaveAmbiguous == clean.octaveAmbiguous);
+        CHECK(actual.candidates == clean.candidates);
+        CHECK(actual.candidateScores == clean.candidateScores);
+        REQUIRE(actual.segments.size() == clean.segments.size());
+        for (std::size_t i = 0; i < actual.segments.size(); ++i) {
+            const auto& a = actual.segments[i];
+            const auto& b = clean.segments[i];
+            CHECK(a.start == b.start && a.end == b.end && a.bpm == b.bpm && a.confidence == b.confidence);
+        }
+        REQUIRE(actual.transitions.size() == clean.transitions.size());
+        for (std::size_t i = 0; i < actual.transitions.size(); ++i) {
+            const auto& a = actual.transitions[i];
+            const auto& b = clean.transitions[i];
+            CHECK(a.start == b.start && a.end == b.end && a.fromBpm == b.fromBpm &&
+                  a.toBpm == b.toBpm && a.confidence == b.confidence);
+        }
+        if (frames == 1823U) {
+            const auto noLow = estimateTempoStructure(raw, active, fps, duration, config, global);
+            REQUIRE(!noLow.segments.empty());
+            const std::vector<std::uint8_t> silentMask(frames, 0);
+            const auto silent = estimateTempoStructure(raw, silentMask, fps, duration, config, global, &shortLow);
+            CHECK(!silent.stable);
+            CHECK(silent.segments.empty());
+            CHECK(silent.transitions.empty());
+        }
     }
 }
 
