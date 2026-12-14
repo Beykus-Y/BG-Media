@@ -62,23 +62,32 @@ struct ManualNextAck {
    submissions must not stage twice. Keep JNI `Busy` as distinct host
    admission outside this native API.
 2. Prepare only an inactive target on the control thread. Transfer one
-   command generation through a fixed-size control-to-render slot. A
-   positive-frame callback must own the readiness→claimed transition
-   before it changes transport, then publish a terminal receipt associated
-   with that track and rendered epoch. Control-side cancellation,
-   invalidation and expiry may win **only before that same claim**.
-   Do not grab a new lock, allocate, use user media, or add a thread in
-   the realtime callback. Existing retirement ownership remains intact.
-3. A control tick can retire an unclaimed timed-out request even while
-   paused or without any callback. If a positive callback is already
-   in flight when the deadline arrives, the host may report
-   `Unconfirmed` and stop queuing further work, but may not report
-   `Cancelled`/`Expired` or start a second player. The already-claimed
-   command needs a terminal result, or the established output-teardown
-   path must finish before handoff. Any promise that a late callback
-   cannot claim a deadline-expired request after control also stalls
-   requires an RT-suitable monotonic deadline check or a narrower
-   documented service contract; the present code provides neither.
+   command generation through a fixed-size control-to-render slot.
+   Only a positive-frame callback can reserve `Pending → Claimed` by
+   compare-and-swap (CAS) on the exact ticket. A successful, on-time
+   claim linearizes at that CAS. The renderer must verify the ticket's
+   native monotonic deadline at the claim boundary, even if the control
+   thread has stalled. For example, a reservation followed by a validated
+   deadline observation **before any transport effect** can reject a
+   reservation whose timing cannot be proven. A pre-CAS time read alone
+   is insufficient: preemption between the read and CAS could allow a
+   late claim. An expired reservation has no transport effects; the
+   renderer publishes its `Expired` terminal. Validation must use an
+   existing supported monotonic source with a demonstrated realtime
+   guarantee on every enabled target. No ad hoc time syscall, new lock,
+   allocation, or extra thread in the callback. Until such a source and
+   boundary are validated, the typed implementation remains blocked.
+3. Control-side cancel, scope invalidation, or expiry can win only by a
+   `Pending → terminal` CAS on the same ticket **before** the renderer's
+   reservation; no reclaim or late render may apply a winning cancellation.
+   A control tick can expire unclaimed work without callbacks. Once the
+   renderer owns the slot, control cannot synthesize a `Cancelled` or
+   `Expired` acknowledgment. A host timeout can report `Unconfirmed`,
+   but neither timeout nor a post-claim `Failed` permits starting a
+   second player until output is proven stopped or a certified safe
+   terminal state proves that the old renderer cannot produce later
+   output for that command. Local play/pause flags are not that proof.
+   Existing retirement ownership remains intact.
 4. Before publication bind the command to the owning session and queue
    generation. A newer seek, removal/queue mutation, stop or replacement
    cancels unclaimed work. Serialize these against claim so stale commands
@@ -88,19 +97,36 @@ struct ManualNextAck {
 
 ## First required native regression
 
-Build against real MixSession and synthetic positive/negative PCM with A
-playing, B prepared, and C pending. After first acceptance, hold positive
-render, issue a zero-frame callback, and assert **no typed Applied**.
-After one real matching B render, assert deterministic `Applied` only
-for that command and that target, then `TargetNotReady(C)` on the next
-request. Remove C and verify stale-revision rejection followed by
-`NoSuccessor` on the current revision. Reject duplicate IDs and stale
-sessions; a stale receipt cannot cancel or complete a new request.
+Use real MixSession with sign-distinct synthetic A/B PCM. Keep B
+prepared and C pending. Drive these cases with deterministic control and
+render steps and a test monotonic clock, never sleeps or timing guesses:
 
-Repeat with paused intent, deliberately hold all callbacks until the
-control deadline, and show that expiry wins before claim. A resumed render
-must not begin B. Exercise the inverse ordering (claim wins; expiry cannot
-be reported), and stop/retarget during the wait. Use a deterministic clock
-or expired input, not sleeps or wall-clock latency assertions. Add
-synthetic Android controller/renderer end-to-end checks only after this
-native contract is established.
+- Accept A → B and withhold a matching positive render. A zero-frame
+  callback, a positive frame for the outgoing A or an older ticket, and
+  a stale session/generation acknowledgment must all leave B unconfirmed.
+  A positive frame alone is not sufficient. `Applied` requires the
+  renderer to confirm the exact ticket, queue generation, B's published
+  master identity, and consumption of the matching position reset.
+  While paused, demonstrate B reset to position zero and emits silence;
+  this is a transport acknowledgment, not audible-output proof. Playing
+  tests can assert B's distinctive PCM in the output buffer, not device
+  playback or latency.
+- Issue the next request after the matched B acknowledgment. Verify
+  `TargetNotReady(C)` carries C and stages nothing. Remove C and verify
+  stale-revision refusal, then `NoSuccessor` on the current revision.
+  Retry/duplicate identifiers may not create a new switch or complete a
+  different command.
+- Stall control **and** withhold render until the deadline passes. Resume
+  with a positive callback while control remains stalled: the renderer
+  must reject the expired ticket and never produce B from it. Separately
+  delay arbitration after a pre-deadline time read until after the
+  deadline; the stale read must not allow transport effects. Also prove
+  that control can expire an unclaimed command with no callback at all.
+- Test both CAS orders explicitly: cancel/retarget/stop wins first and no
+  later B application occurs; renderer reserves first and control cannot
+  report cancellation or enable fallback. For the latter also drive
+  timeout and post-claim failure, demonstrating that fallback is refused
+  until verified stop or certified safe terminal state.
+
+A controller/JNI follow-up must exercise the same authority and single
+output-owner contract; none of these typed paths exists yet.
